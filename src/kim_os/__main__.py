@@ -49,8 +49,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         run_id = runtime.run_store.list()[-1]["run-id"]
-        runtime.approve_contract(run_id, "mock-owner-action")
-        runtime.confirm_workspace(run_id, "mock-owner-action", git_init=False)
+        runtime.approve_and_run(run_id, "mock-owner-action", git_init=False)
         result = runtime.execute_confirmed(run_id)
         print(f"MOCK_E2E {run_id} {result['receipt']['verification-result']}")
         return 0 if result["receipt"]["verification-result"] == "PASS" else 1
@@ -63,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
     except (KimOSError, OSError, ValueError) as exc:
         print(f"KIM OS error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        ui.report_interrupted()
+        return 130
 
 
 if __name__ == "__main__":

@@ -71,6 +71,7 @@ class MockAdapter(EngineAdapter):
             goal = intent.get("project-purpose", "Skapa ett avgränsat projekt")
             normalized: dict[str, Any] = {
                 "goal": goal,
+                "workspace_root": intent.get("normalized-workspace", "UNKNOWN"),
                 "verified_facts": [
                     {"fact": f"Begärd projektrot: {intent.get('normalized-workspace', 'UNKNOWN')}", "evidence": "immutable intent", "validation": "PASS"}
                 ],
@@ -79,7 +80,14 @@ class MockAdapter(EngineAdapter):
                 ],
                 "decisive_questions": [],
                 "reversible_defaults": [
-                    {"default_id": "default-structure", "affected_question_id": "none", "value": "Dokument-first bootstrap", "rationale": "Ofarligt och reversibelt", "rollback": "Ta bort den nya projektroten om den endast innehåller bootstrap-paketet"}
+                    {"default_id": "default-structure", "affected_question_id": "none", "value": "Dokument-first bootstrap", "rationale": "Ofarligt och reversibelt", "rollback": "Ta bort den nya projektroten om den endast innehåller bootstrap-paketet", "selection_status": "AUTO_SELECTED"}
+                ],
+                "future_system_gates": [
+                    {
+                        "gate_id": "EXPERIMENTAL_APPROVE_AND_RUN_WORKSPACE_SCOPE",
+                        "notice": "Workspace-write kräver explicit GODKÄNN OCH KÖR för exakt revision och projektrot.",
+                        "condition": "Före första bootstrap-write",
+                    }
                 ],
                 "scope": ["Skapa KIM-BOOTSTRAP med planeringsartefakter"],
                 "out_of_scope": ["Applikationskod", "Remote", "Push", "Deployment", "Persistent governing memory"],

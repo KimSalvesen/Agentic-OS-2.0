@@ -178,7 +178,7 @@ class RegistryAndUITests(RuntimeTestCase):
         self.assertIn("mock failure", evidence[0].read_text(encoding="utf-8", errors="strict"))
         self.assertEqual(run_id, runtime.active_runs()[0]["run-id"])
         output: list[str] = []
-        ConsoleUI(runtime, output_fn=output.append).show_active_runs()
+        ConsoleUI(runtime, input_fn=lambda _: "", output_fn=output.append).show_active_runs()
         rendered = "\n".join(output)
         self.assertIn(run_id, rendered)
         self.assertIn("BLOCKED", rendered)

@@ -90,7 +90,7 @@ class CheckpointManager:
         action_id = checkpoint.get("approval-status", {}).get("action-id")
         actions = self.approval_store.list_actions(run_id)
         approvals = [item for item in actions if item.get("action-id") == action_id]
-        if not approvals or approvals[0].get("action") != "APPROVE":
+        if not approvals or approvals[0].get("action") not in {"APPROVE", "APPROVE_AND_RUN"}:
             raise CheckpointValidationError("Experimental approval action is missing")
         approval = approvals[0]
         if approval.get("exact-hash") != checkpoint["contract-hash"]:

@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from .contracts import blocking_questions
 from .core import (
+    CONTINUE_CURRENT_STATE,
     RESUME_CHECKPOINT,
     RESUME_NOT_RESUMABLE,
     RESUME_PRE_EXECUTION_UNBLOCK,
@@ -38,6 +39,7 @@ class ConsoleUI:
         self.runtime = runtime
         self.input = input_fn
         self.output = output_fn
+        self.current_run_id: str | None = None
 
     @staticmethod
     def render_menu() -> str:
@@ -45,9 +47,9 @@ class ConsoleUI:
 
     def run(self) -> int:
         while True:
-            self.output("\n" + MENU)
-            choice = self.input("\nVal: ").strip()
             try:
+                self.output("\n" + MENU)
+                choice = self.input("\nVal: ").strip()
                 if choice == "1":
                     self.start_project()
                 elif choice == "2":
@@ -64,59 +66,88 @@ class ConsoleUI:
                     self.output("Ogiltigt val.")
             except (KimOSError, OSError, ValueError) as exc:
                 self.output(f"Fel: {exc}")
+            except KeyboardInterrupt:
+                self.report_interrupted()
+                return 130
+
+    def report_interrupted(self) -> None:
+        if self.current_run_id:
+            self.output(f"Körningen pausades säkert. Run-id: {self.current_run_id}")
+        else:
+            self.output("Åtgärden avbröts. Ingen run skapades.")
 
     def _ask_optional(self, prompt: str, default: str = "") -> str:
         suffix = f" [{default}]" if default else ""
         value = self.input(f"{prompt}{suffix}: ").strip()
         return value or default
 
+    def _ask_multiline(self, prompt: str) -> str:
+        """Keep a pasted block in one field; a blank line ends interactively entered text."""
+
+        first = self.input(f"{prompt} (avsluta med tom rad): ")
+        if not first:
+            return ""
+        if "\n" in first or "\r" in first:
+            return "\n".join(line.rstrip() for line in first.splitlines()).strip()
+        lines = [first.rstrip()]
+        while True:
+            line = self.input("... ")
+            if not line:
+                return "\n".join(lines).strip()
+            lines.append(line.rstrip())
+
     def start_project(self) -> None:
         settings = self.runtime.settings.load()
-        purpose = self.input("Vad vill du skapa? ").strip()
+        known_run_ids = {run["run-id"] for run in self.runtime.run_store.list()}
+        purpose = self._ask_multiline("Vad vill du skapa?")
+        if not purpose:
+            raise ValueError("Beskriv vad projektet ska åstadkomma")
         default_path = str(Path(settings["default-project-root"]) / "nytt-projekt")
         workspace = self._ask_optional("Var ska projektet ligga?", default_path)
-        constraints_text = self.input("Kända begränsningar? ").strip()
-        actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
-        project_name = self._ask_optional("Projektnamn", Path(workspace).name)
-        risk = self._ask_optional("Risknivå", "STANDARD").upper()
-        engine = self._ask_optional("Önskad motor", settings["default-engine"])
-        technical = self._ask_optional("Teknisk miljö", "Inte angiven")
-        context = self._ask_optional("Ytterligare kontext", "")
-        constraints = [item.strip() for item in constraints_text.split(";") if item.strip()]
+        constraints_text = self._ask_multiline("Kända begränsningar?")
+        actor = os.environ.get("USERNAME", "local-owner")
+        project_name = Path(workspace).name
+        risk = "STANDARD"
+        engine = settings["default-engine"]
+        technical = "Inte angiven"
+        context = ""
+        constraints = [
+            item.strip()
+            for line in constraints_text.splitlines()
+            for item in line.split(";")
+            if item.strip()
+        ]
         self.output("\nSkapar immutable intent och startar separat UNDERSTANDING-context …")
-        contract = self.runtime.create_project_run(
-            {
-                "project-purpose": purpose,
-                "requested-workspace": workspace,
-                "constraints": constraints,
-                "actor-label": actor,
-                "project-name": project_name,
-                "risk-level": risk,
-                "desired-engine": engine,
-                "technical-environment": technical,
-                "additional-context": context,
-            }
-        )
+        try:
+            contract = self.runtime.create_project_run(
+                {
+                    "project-purpose": purpose,
+                    "requested-workspace": workspace,
+                    "constraints": constraints,
+                    "actor-label": actor,
+                    "project-name": project_name,
+                    "risk-level": risk,
+                    "desired-engine": engine,
+                    "technical-environment": technical,
+                    "additional-context": context,
+                }
+            )
+        except KeyboardInterrupt:
+            created = [
+                run["run-id"]
+                for run in self.runtime.run_store.list()
+                if run["run-id"] not in known_run_ids
+            ]
+            if created:
+                self.current_run_id = created[-1]
+            raise
         run_id = contract["run-id"]
-        contract = self._resolve_blocking(run_id, actor, contract)
+        self.current_run_id = run_id
         self._decision_loop(run_id, actor, contract)
 
     def _resolve_blocking(
         self, run_id: str, actor: str, contract: dict[str, Any]
     ) -> dict[str, Any]:
-        attempts = 0
-        while blocking_questions(contract["payload"]):
-            attempts += 1
-            if attempts > 3:
-                raise ValueError("Avgörande frågor förblev blockerande efter tre revisioner")
-            self.output(self.render_contract(contract))
-            answers: dict[str, str] = {}
-            for question in blocking_questions(contract["payload"]):
-                answer = self.input(f"Svar på {question['question_id']}: {question['question']}\n> ").strip()
-                if not answer:
-                    raise ValueError("En blockerande fråga kräver ett explicit svar")
-                answers[question["question_id"]] = answer
-            contract = self.runtime.answer_decisive_questions(run_id, actor, answers)
         return contract
 
     @staticmethod
@@ -133,32 +164,38 @@ class ConsoleUI:
 
     def render_contract(self, contract: dict[str, Any]) -> str:
         payload = contract["payload"]
+        run = self.runtime.run_store.get(contract["run-id"])
+        selected_defaults = [
+            item
+            for item in payload["reversible_defaults"]
+            if item.get("selection_status") == "AUTO_SELECTED"
+        ]
+        questions = blocking_questions(payload)
         lines = [
             "",
-            f"FÖRSTÅELSEKONTRAKT — REVISION {contract['revision-number']}",
+            f"FÖRSTÅELSE — {run['project-name']}",
+            f"REVISION {contract['revision-number']}",
             f"ID: {contract['contract-revision-id']}",
             f"Hash: {contract['contract-hash']}",
             "",
-            f"Mål\n  {payload['goal']}",
+            f"JAG FÖRSTÅR ATT DU VILL:\n  {payload['goal']}",
         ]
-        lines.extend(self._lines("Verifierade fakta", payload["verified_facts"]))
-        lines.extend(self._lines("Antaganden", payload["assumptions"]))
-        lines.extend(self._lines("Avgörande frågor", payload["decisive_questions"]))
-        lines.extend(self._lines("Reversibla standardval", payload["reversible_defaults"]))
-        lines.extend(self._lines("Scope", payload["scope"]))
-        lines.extend(self._lines("Out of scope", payload["out_of_scope"]))
-        lines.extend(self._lines("Risker", payload["risks"]))
-        lines.extend(self._lines("Föreslagen projektstruktur", payload["project_structure"]))
-        lines.extend(self._lines("Acceptanskriterier", payload["acceptance_criteria"]))
-        lines.extend(self._lines("Verifieringsplan", payload["verification_plan"]))
+        lines.extend(self._lines("DETTA SKA BYGGAS:", payload["scope"]))
+        lines.extend(self._lines("DETTA SKA INTE GÖRAS:", payload["out_of_scope"]))
+        lines.extend(self._lines("TEKNISKA STANDARDVAL:", selected_defaults))
+        lines.extend(self._lines("RESULTATET ÄR GODKÄNT NÄR:", payload["acceptance_criteria"]))
+        lines.extend(self._lines("SÄKERHET / BEGRÄNSNINGAR:", payload["risks"]))
+        lines.extend(self._lines("FRÅGOR SOM VERKLIGEN KRÄVER DITT BESLUT:", questions))
+        lines.extend(self._lines("FRAMTIDA SYSTEMGATES:", payload["future_system_gates"]))
+        lines.append(f"EXAKT NY PROJEKTROT:\n  {payload['workspace_root']}")
         lines.extend(
             [
                 "",
-                "Experimental approval — not cryptographically owner-signed",
+                "Experimental approval — formal owner signing not yet implemented.",
                 "",
-                "[1] Godkänn",
-                "[2] Ändra",
-                "[3] Avvisa",
+                "[1] GODKÄNN OCH KÖR",
+                "[2] ÄNDRA",
+                "[3] AVVISA",
                 "[0] Avbryt",
             ]
         )
@@ -175,16 +212,18 @@ class ConsoleUI:
             if allow_back and choice.lower() == "b":
                 return
             if choice == "1":
-                self.runtime.approve_contract(run_id, actor)
-                self._confirm_and_execute(run_id, actor)
+                if blocking_questions(contract["payload"]):
+                    self.output("Alla verkligt blockerande frågor måste lösas via ÄNDRA före godkännande.")
+                    continue
+                self.runtime.approve_and_run(run_id, actor)
+                self._execute_approved(run_id)
                 return
             if choice == "2":
-                change = self.input("Beskriv exakt ändring: ").strip()
+                change = self._ask_multiline("Vad vill du ändra?")
                 if not change:
                     self.output("Ändringstext krävs.")
                     continue
                 contract = self.runtime.request_change(run_id, actor, change)
-                contract = self._resolve_blocking(run_id, actor, contract)
                 continue
             if choice == "3":
                 self.runtime.reject_contract(run_id, actor)
@@ -195,6 +234,20 @@ class ConsoleUI:
                 self.output("Run avslutades säkert med CANCELLED.")
                 return
             self.output("Ogiltigt val.")
+
+    def _execute_approved(self, run_id: str, *, allow_owned_resume: bool = False) -> None:
+        run = self.runtime.run_store.get(run_id)
+        target = run["project-workspace"]
+        result = self.runtime.execute_confirmed(run_id, allow_owned_resume=allow_owned_resume)
+        receipt = result["receipt"]
+        self.output(f"\nResultat: {receipt['verification-result']}")
+        self.output(f"Receipt: {receipt['receipt-id']}")
+        self.output(f"Projektstartpaket: {Path(target) / 'KIM-BOOTSTRAP'}")
+        if self.runtime.settings.load()["auto-open-result"]:
+            try:
+                os.startfile(str(Path(target) / "KIM-BOOTSTRAP"))  # type: ignore[attr-defined]
+            except OSError as exc:
+                self.output(f"Kunde inte öppna resultatet automatiskt: {exc}")
 
     def _confirm_and_execute(self, run_id: str, actor: str) -> None:
         run = self.runtime.run_store.get(run_id)
@@ -227,22 +280,70 @@ class ConsoleUI:
         if not records:
             self.output("Inga aktiva körningar.")
             return
-        self.output("RUN-ID | PROJECT | SKILL | STATE | ENGINE | LAST EVENT | NEXT ACTION")
-        for run in records:
+        self.output("AKTIVA KÖRNINGAR")
+        for index, run in enumerate(records, start=1):
             self.output(
-                " | ".join(
-                    str(run.get(key, ""))
-                    for key in (
-                        "run-id",
-                        "project-name",
-                        "skill-id",
-                        "current-state",
-                        "engine",
-                        "last-event",
-                        "next-action",
-                    )
-                )
+                f"[{index}] {run['project-name']} — {run['run-id']} — {run['current-state']} — "
+                f"NEXT ACTION: {run['next-action']}"
             )
+        choice = self.input("Välj run (tomt = tillbaka): ").strip()
+        if not choice:
+            return
+        try:
+            run = records[int(choice) - 1]
+        except (ValueError, IndexError):
+            self.output("Ogiltigt val.")
+            return
+        self.current_run_id = run["run-id"]
+        while True:
+            self.output("\nAKTIV KÖRNING")
+            self.output(f"Project: {run['project-name']}")
+            self.output(f"State: {run['current-state']}")
+            self.output(f"Next action: {run['next-action']}")
+            self.output(f"Last event: {run['last-event']}")
+            self.output("\n[1] Fortsätt\n[2] Visa detaljer\n[0] Tillbaka")
+            action = self.input("Val: ").strip()
+            if action == "1":
+                self._continue_active_run(run["run-id"])
+                return
+            if action == "2":
+                self._show_run_details(run)
+            elif action == "0":
+                return
+            else:
+                self.output("Ogiltigt val.")
+
+    def _show_run_details(self, run: dict[str, Any]) -> None:
+        for key in (
+            "run-id",
+            "intent-id",
+            "skill-id",
+            "project-workspace",
+            "current-state",
+            "contract-revision-id",
+            "last-event",
+            "next-action",
+            "event-chain-head",
+        ):
+            self.output(f"{key}: {run.get(key)}")
+
+    def _continue_active_run(self, run_id: str) -> None:
+        classification = self.runtime.classify_dispatch(run_id)
+        self.output(f"Continue type: {classification['dispatch-type']}")
+        if classification["dispatch-type"] == CONTINUE_CURRENT_STATE:
+            outcome = self.runtime.continue_current_state(run_id)
+            run = outcome["run"]
+            if run["current-state"] == "APPROVED":
+                self._execute_approved(run_id)
+                return
+            intent = self.runtime.run_store.get_intent(run_id)
+            actor = intent["content"].get("actor-label", os.environ.get("USERNAME", "local-owner"))
+            self._decision_loop(run_id, actor, outcome["contract"], allow_back=True)
+            return
+        if classification["dispatch-type"] in {RESUME_PRE_EXECUTION_UNBLOCK, RESUME_CHECKPOINT}:
+            self.resume(run_id)
+            return
+        self.output(f"Körningen kan inte fortsättas: {classification['reason']}")
 
     def show_pending_decisions(self) -> None:
         pending = self.runtime.pending_decisions()
@@ -365,20 +466,7 @@ Persistent governing memory: DISABLED"""
             self.runtime.settings.update({"auto-open-result": value})
 
     def resume(self, run_id: str) -> None:
-        run = self.runtime.run_store.get(run_id)
-        if run["current-state"] == "AWAITING_OWNER_APPROVAL":
-            actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
-            contract = self.runtime.run_store.get_contract(run_id, run["contract-revision-id"])
-            self._decision_loop(run_id, actor, contract)
-            return
-        if run["current-state"] == "APPROVED":
-            actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
-            if run.get("workspace-confirmation-action-id"):
-                result = self.runtime.execute_confirmed(run_id)
-                self.output(f"Resultat: {result['receipt']['verification-result']}")
-            else:
-                self._confirm_and_execute(run_id, actor)
-            return
+        self.current_run_id = run_id
         classification = self.runtime.classify_resume(run_id)
         self.output(f"Resume type: {classification['resume-type']}")
         self.output(f"Previous state: {classification['previous-state']}")
@@ -419,8 +507,7 @@ Persistent governing memory: DISABLED"""
         if classification["resume-type"] == RESUME_CHECKPOINT:
             resumed = outcome["run"]
             self.output(f"Checkpoint verifierat. Run återupptagen till {resumed['current-state']}.")
-            result = self.runtime.execute_confirmed(run_id, allow_owned_resume=True)
-            self.output(f"Resultat: {result['receipt']['verification-result']}")
+            self._execute_approved(run_id, allow_owned_resume=True)
 
 
 class ProjectBootstrapSkillName:

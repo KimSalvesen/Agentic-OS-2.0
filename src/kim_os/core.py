@@ -12,6 +12,7 @@ from .contracts import (
     UNDERSTANDING_SCHEMA,
     blocking_questions,
     build_context_package,
+    normalize_understanding_semantics,
     validate_understanding,
 )
 from .engines import CodexAdapter, EngineAdapter, EngineRegistry, MockAdapter
@@ -42,6 +43,7 @@ TERMINAL_STATES = {"COMPLETE", "FAILED", "CANCELLED", "SUPERSEDED"}
 RESUME_PRE_EXECUTION_UNBLOCK = "PRE_EXECUTION_UNBLOCK"
 RESUME_CHECKPOINT = "CHECKPOINT_RESUME"
 RESUME_NOT_RESUMABLE = "NOT_RESUMABLE"
+CONTINUE_CURRENT_STATE = "CONTINUE_CURRENT_STATE"
 RUN_ID_PATTERN = re.compile(r"run-[A-Za-z0-9][A-Za-z0-9-]*\Z")
 SAFE_PRE_EXECUTION_TARGETS = {
     "INTENT_REGISTERED": "UNDERSTANDING",
@@ -359,9 +361,13 @@ class KimRuntime:
             context_package=context,
             output_schema=UNDERSTANDING_SCHEMA,
             instruction=(
-                "Create a proposed understanding contract for a new project. Separate verified facts from "
-                "assumptions, expose all decisive questions and reversible defaults, keep high-risk or external "
-                "actions out of scope, and do not claim owner authority. Use supplemental inputs exactly when present."
+                "Create one complete proposed understanding contract for a new project. Ask a decisive question "
+                "only when the answer changes the goal, scope, important product behavior, safety/risk, acceptance "
+                "criteria, or an irreversible owner choice. Select safe reversible technical defaults without asking "
+                "the owner. Never turn workspace-write authority, execution approval, memory elevation, policy "
+                "activation, or verification authority into a project question; list those as future_system_gates. "
+                "Include the exact normalized workspace root, keep high-risk or external actions out of scope, do not "
+                "claim owner authority, and use supplemental inputs exactly when present."
             ),
         )
         self._save_invocation_summary(run, result)
@@ -391,7 +397,12 @@ class KimRuntime:
             raise EngineInvocationError(
                 self._adapter_failure_message(run, result, phase="UNDERSTANDING")
             )
-        errors = validate_understanding(result.normalized)
+        normalized, semantic_corrections = normalize_understanding_semantics(
+            result.normalized,
+            workspace_root=run["project-workspace"],
+            inherited_payload=parent["payload"] if parent else None,
+        )
+        errors = validate_understanding(normalized)
         if errors:
             blocker = {
                 "blocker-id": new_id("blocker"),
@@ -431,7 +442,8 @@ class KimRuntime:
                 {"input-id": item["input-id"], "content-hash": item["content-hash"]}
                 for item in human_inputs
             ],
-            "payload": result.normalized,
+            "payload": normalized,
+            "semantic-corrections": semantic_corrections,
             "status": "PROPOSED",
             "mode": "EXPERIMENTAL",
         }
@@ -616,6 +628,8 @@ class KimRuntime:
         return record
 
     def approve_contract(self, run_id: str, actor_label: str) -> dict[str, Any]:
+        """Legacy two-step experimental approval retained for persisted v0.1 runs."""
+
         run = self.run_store.get(run_id)
         if run["current-state"] != "AWAITING_OWNER_APPROVAL":
             raise InvalidTransitionError("APPROVE requires AWAITING_OWNER_APPROVAL")
@@ -647,11 +661,92 @@ class KimRuntime:
         )
         return action
 
+    def approve_and_run(
+        self, run_id: str, actor_label: str, *, git_init: bool = False
+    ) -> dict[str, Any]:
+        """Record the single bootstrap owner gate for the exact proposed contract and root."""
+
+        run, intent, events = self._verified_resume_records(run_id)
+        if run["current-state"] != "AWAITING_OWNER_APPROVAL":
+            raise InvalidTransitionError("APPROVE_AND_RUN requires AWAITING_OWNER_APPROVAL")
+        contract = self._verified_current_contract(run, events)
+        if blocking_questions(contract["payload"]):
+            raise InvalidTransitionError(
+                "APPROVE_AND_RUN is refused while blocking decisive questions remain"
+            )
+        target = self.skill.validate_workspace(Path(run["project-workspace"]))
+        normalized_target = str(target)
+        if contract["payload"].get("workspace_root") != normalized_target:
+            raise InvalidTransitionError(
+                "APPROVE_AND_RUN workspace does not match the exact contract revision"
+            )
+        scope = {
+            "type": "approved_autonomous_bootstrap_window",
+            "id": run_id,
+            "operation": "project.bootstrap.v1",
+            "approved-workspace-root": normalized_target,
+            "write-set": [f"{ProjectBootstrapSkill.package_name}/"],
+            "normal-actions": [
+                "bootstrap-artifact-write",
+                "internal-engine-use",
+                "verification",
+                "checkpoint",
+                "receipt",
+                "normal-tests",
+            ],
+            "denied-actions": [
+                "write-outside-approved-root",
+                "push",
+                "remote-mutation",
+                "deploy",
+            ],
+            "risk-class": intent["content"].get("risk-level", "STANDARD"),
+            "runtime-safety-profile": "EXPERIMENTAL_SAFE_LOCAL_BOOTSTRAP",
+        }
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="APPROVE_AND_RUN",
+            subject={"type": "UNDERSTANDING_CONTRACT", "id": contract["contract-revision-id"]},
+            exact_revision=contract["contract-revision-id"],
+            exact_hash=contract["contract-hash"],
+            scope=scope,
+        )
+        run["approved-contract-revision-id"] = contract["contract-revision-id"]
+        run["experimental-approval-action-id"] = action["action-id"]
+        # The one action binds both the contract and its exact local write boundary.
+        run["workspace-confirmation-action-id"] = action["action-id"]
+        run["git-init-confirmed"] = git_init
+        run["next-action"] = "EXECUTE_BOOTSTRAP"
+        self._emit(
+            run,
+            "EXPERIMENTAL.APPROVAL_ACCEPTED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={
+                "action-id": action["action-id"],
+                "action": "APPROVE_AND_RUN",
+                "contract-revision-id": contract["contract-revision-id"],
+                "contract-hash": contract["contract-hash"],
+                "approved-workspace-root": normalized_target,
+                "risk-class": scope["risk-class"],
+                "formal-gate": "NOT IMPLEMENTED",
+            },
+            to_state="APPROVED",
+        )
+        return action
+
     def request_change(
-        self, run_id: str, actor_label: str, change_instruction: str
+        self,
+        run_id: str,
+        actor_label: str,
+        change_instruction: str,
+        *,
+        proposed_workspace: Path | None = None,
     ) -> dict[str, Any]:
         run = self.run_store.get(run_id)
         if run["current-state"] not in {
+            "UNDERSTANDING",
             "AWAITING_OWNER_APPROVAL",
             "APPROVED",
             "PLANNED",
@@ -691,6 +786,11 @@ class KimRuntime:
             )
             run["experimental-approval-action-id"] = None
             run["approved-contract-revision-id"] = None
+            run["workspace-confirmation-action-id"] = None
+        previous_workspace = run["project-workspace"]
+        if proposed_workspace is not None:
+            run["project-workspace"] = str(proposed_workspace)
+            run["project-name"] = proposed_workspace.name
         self._emit(
             run,
             "CHANGE_REQUESTED",
@@ -703,6 +803,8 @@ class KimRuntime:
                 "subject-contract-hash": parent["contract-hash"],
                 "change-reason-input-id": input_record["input-id"],
                 "requested-new-revision-id": target,
+                "previous-workspace-root": previous_workspace,
+                "proposed-workspace-root": run["project-workspace"],
             },
             to_state="UNDERSTANDING",
         )
@@ -717,8 +819,8 @@ class KimRuntime:
 
     def reject_contract(self, run_id: str, actor_label: str) -> dict[str, Any]:
         run = self.run_store.get(run_id)
-        if run["current-state"] != "AWAITING_OWNER_APPROVAL":
-            raise InvalidTransitionError("REJECT requires AWAITING_OWNER_APPROVAL")
+        if run["current-state"] not in {"UNDERSTANDING", "AWAITING_OWNER_APPROVAL"}:
+            raise InvalidTransitionError("REJECT requires an active UNDERSTANDING contract")
         contract = self.run_store.get_contract(run_id, run["contract-revision-id"])
         action = self._owner_action(
             run=run,
@@ -732,7 +834,7 @@ class KimRuntime:
         blocker = {
             "blocker-id": new_id("blocker"),
             "blocker-reason": "OWNER_REJECTED_REVISION",
-            "blocked-from-state": "AWAITING_OWNER_APPROVAL",
+            "blocked-from-state": run["current-state"],
             "blocked-at-event-cursor": run["event-cursor"] + 2,
             "execution-started": False,
             "verified-checkpoint-id": None,
@@ -832,20 +934,19 @@ class KimRuntime:
         self, run_id: str, actor_label: str, requested_workspace: str
     ) -> dict[str, Any]:
         run = self.run_store.get(run_id)
-        if run["current-state"] != "APPROVED":
-            raise InvalidTransitionError("Workspace proposal change requires APPROVED state")
+        if run["current-state"] not in {
+            "UNDERSTANDING",
+            "AWAITING_OWNER_APPROVAL",
+            "APPROVED",
+        }:
+            raise InvalidTransitionError("Workspace proposal change requires a proposed contract")
         normalized = self.skill.validate_workspace(normalize_path(requested_workspace))
-        contract = self.request_change(
+        return self.request_change(
             run_id,
             actor_label,
             f"Change the project workspace proposal to this exact normalized path: {normalized}",
+            proposed_workspace=normalized,
         )
-        updated = self.run_store.get(run_id)
-        updated["project-workspace"] = str(normalized)
-        updated["project-name"] = normalized.name
-        updated["next-action"] = "EXPERIMENTAL_CONTRACT_DECISION"
-        self.run_store.save_projection(updated)
-        return contract
 
     def reject_workspace_proposal(self, run_id: str, actor_label: str) -> dict[str, Any]:
         run = self.run_store.get(run_id)
@@ -890,7 +991,10 @@ class KimRuntime:
     def _approval_for_run(self, run: dict[str, Any]) -> dict[str, Any]:
         action_id = run.get("experimental-approval-action-id")
         for action in self.approval_store.list_actions(run["run-id"]):
-            if action["action-id"] == action_id and action["action"] == "APPROVE":
+            if action["action-id"] == action_id and action["action"] in {
+                "APPROVE",
+                "APPROVE_AND_RUN",
+            }:
                 return action
         raise InvalidTransitionError("Exact experimental approval action is missing")
 
@@ -944,6 +1048,15 @@ class KimRuntime:
         approval = self._approval_for_run(run)
         if approval["exact-hash"] != contract["contract-hash"]:
             raise InvalidTransitionError("Experimental approval hash does not match contract")
+        if approval["action"] == "APPROVE_AND_RUN":
+            scope = approval.get("scope", {})
+            approved_root = scope.get("approved-workspace-root")
+            if approved_root != run["project-workspace"]:
+                raise InvalidTransitionError("Approved workspace root does not match the run projection")
+            if scope.get("write-set") != [f"{ProjectBootstrapSkill.package_name}/"]:
+                raise InvalidTransitionError("APPROVE_AND_RUN write scope is not the canonical bootstrap set")
+            if run.get("workspace-confirmation-action-id") != approval["action-id"]:
+                raise InvalidTransitionError("Single-gate workspace binding is inconsistent")
         if run["current-state"] == "APPROVED":
             run["executor"] = {
                 "adapter-id": "core.project-bootstrap.experimental.v1",
@@ -1208,6 +1321,165 @@ class KimRuntime:
         if registrations[0].get("payload", {}).get("intent-hash") != intent.get("content-hash"):
             raise InvalidTransitionError("Resume refused: ledger intent hash does not match immutable intent")
         return run, intent, events
+
+    def _verified_current_contract(
+        self, run: dict[str, Any], events: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        revision_id = run.get("contract-revision-id")
+        if not revision_id:
+            raise InvalidTransitionError("Current-state continuation has no contract revision")
+        contract = self.run_store.get_contract(run["run-id"], revision_id)
+        if contract.get("run-id") != run["run-id"] or contract.get("intent-id") != run["intent-id"]:
+            raise InvalidTransitionError("Current contract run/intent binding is inconsistent")
+        creation_events = [
+            event
+            for event in events
+            if event.get("event-type") == "CONTRACT_REVISION_CREATED"
+            and event.get("contract-revision-id") == revision_id
+            and event.get("payload", {}).get("contract-hash") == contract.get("contract-hash")
+        ]
+        if len(creation_events) != 1:
+            raise InvalidTransitionError(
+                "Current contract is not bound to exactly one immutable creation event"
+            )
+        return contract
+
+    def classify_dispatch(self, run_id: str) -> dict[str, Any]:
+        """Classify live continuation independently from recovery resume semantics."""
+
+        run, _, events = self._verified_resume_records(run_id)
+        state = run["current-state"]
+        next_action = run.get("next-action")
+        if state == "UNDERSTANDING" and next_action == "START_UNDERSTANDING":
+            if run.get("contract-revision-id"):
+                raise InvalidTransitionError(
+                    "Current-state continuation is inconsistent: START_UNDERSTANDING already has a contract"
+                )
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "The initial read-only understanding invocation was interrupted",
+            }
+        if state == "UNDERSTANDING" and next_action == "ANSWER_DECISIVE_QUESTIONS":
+            self._verified_current_contract(run, events)
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "Live understanding requires a defined owner-facing continuation",
+            }
+        if state == "AWAITING_OWNER_APPROVAL" and next_action == "EXPERIMENTAL_CONTRACT_DECISION":
+            self._verified_current_contract(run, events)
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "The exact proposed contract is awaiting an owner decision",
+            }
+        if state == "APPROVED" and next_action == "EXECUTE_BOOTSTRAP":
+            self._verified_current_contract(run, events)
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "The approved bootstrap window has normal work remaining",
+            }
+        recovery = self.classify_resume(run_id)
+        return {
+            "dispatch-type": recovery["resume-type"],
+            "previous-state": recovery["previous-state"],
+            "next-action": next_action,
+            "reason": recovery["reason"],
+            "recovery": recovery,
+        }
+
+    def continue_current_state(self, run_id: str) -> dict[str, Any]:
+        classification = self.classify_dispatch(run_id)
+        if classification["dispatch-type"] != CONTINUE_CURRENT_STATE:
+            raise InvalidTransitionError(
+                f"CONTINUE_CURRENT_STATE refused: classified as {classification['dispatch-type']}"
+            )
+        run, _, events = self._verified_resume_records(run_id)
+        contract = (
+            self._verified_current_contract(run, events)
+            if run.get("contract-revision-id")
+            else None
+        )
+        if run["current-state"] == "UNDERSTANDING":
+            if contract is None:
+                self._emit(
+                    run,
+                    "UNDERSTANDING_STARTED",
+                    actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                    payload={
+                        "execution-authority": False,
+                        "mode": "EXPERIMENTAL",
+                        "separate-invocation": True,
+                        "continued-after-interrupt": True,
+                    },
+                )
+                contract = self._generate_contract(
+                    run,
+                    parent=None,
+                    human_inputs=[],
+                    reason="Continue interrupted initial understanding",
+                )
+                run = self.run_store.get(run_id)
+                return {
+                    **classification,
+                    "run": run,
+                    "contract": contract,
+                    "requires-human-input": bool(blocking_questions(contract["payload"])),
+                }
+            _, corrections = normalize_understanding_semantics(
+                contract["payload"], workspace_root=run["project-workspace"]
+            )
+            if not corrections:
+                return {
+                    **classification,
+                    "run": run,
+                    "contract": contract,
+                    "requires-human-input": bool(blocking_questions(contract["payload"])),
+                }
+            correction_event = self._emit(
+                run,
+                "UNDERSTANDING_SEMANTIC_CORRECTION_RECORDED",
+                actor={"type": "core", "id": "understanding-boundary.experimental.v1"},
+                payload={
+                    "source-contract-revision-id": contract["contract-revision-id"],
+                    "source-contract-hash": contract["contract-hash"],
+                    "corrections": corrections,
+                    "owner-action": False,
+                    "free-conversation-history-used": False,
+                },
+                contract_revision_id=contract["contract-revision-id"],
+            )
+            self._emit(
+                run,
+                "UNDERSTANDING_STARTED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                causation_id=correction_event["event-id"],
+                payload={
+                    "execution-authority": False,
+                    "mode": "EXPERIMENTAL",
+                    "separate-invocation": True,
+                    "source-contract-revision-id": contract["contract-revision-id"],
+                },
+            )
+            contract = self._generate_contract(
+                run,
+                parent=contract,
+                human_inputs=[],
+                reason="Runtime semantic correction: project questions versus system gates",
+            )
+            run = self.run_store.get(run_id)
+        return {
+            **classification,
+            "run": run,
+            "contract": contract,
+            "requires-human-input": bool(blocking_questions(contract["payload"])),
+        }
 
     @staticmethod
     def _not_resumable(
