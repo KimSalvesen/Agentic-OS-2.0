@@ -29,12 +29,22 @@ class CheckpointManager:
         *,
         run: dict[str, Any],
         contract: dict[str, Any],
+        execution_envelope: dict[str, Any],
         artifacts: list[dict[str, Any]],
         verification_status: str,
     ) -> dict[str, Any]:
         chain = self.ledger.verify(run["run-id"])
         if not chain.valid:
             raise CheckpointValidationError(chain.error or "Cannot checkpoint an invalid event chain")
+        approvals = [
+            action
+            for action in self.approval_store.list_actions(run["run-id"])
+            if action.get("action-id") == run.get("experimental-approval-action-id")
+            and action.get("action") in {"APPROVE", "APPROVE_AND_RUN"}
+        ]
+        if len(approvals) != 1:
+            raise CheckpointValidationError("Exact experimental approval action is missing")
+        approval = approvals[0]
         checkpoint: dict[str, Any] = {
             "checkpoint-id": new_id("cp"),
             "checkpoint-version": "1.0.0-experimental",
@@ -51,8 +61,26 @@ class CheckpointManager:
             "artifact-hashes": artifacts,
             "approval-status": {
                 "status": "EXPERIMENTAL_APPROVED",
-                "action-id": run.get("experimental-approval-action-id"),
+                "action-id": approval["action-id"],
+                "record-hash": approval["record-hash"],
                 "formal-authority": "NOT_IMPLEMENTED",
+            },
+            "execution-envelope": {
+                "envelope-id": execution_envelope["envelope-id"],
+                "record-hash": execution_envelope["record-hash"],
+                "run-id": execution_envelope["run-id"],
+                "intent-id": execution_envelope["intent-id"],
+                "contract-revision-id": execution_envelope["contract-revision-id"],
+                "contract-hash": execution_envelope["contract-hash"],
+                "approved-workspace-root": execution_envelope["approved-workspace-root"],
+                "owner-approval-action-id": execution_envelope["owner-approval-action-id"],
+                "workspace-confirmation-action-id": execution_envelope[
+                    "workspace-confirmation-action-id"
+                ],
+                "risk-class": execution_envelope["risk-class"],
+                "allowed-action-classes": execution_envelope["allowed-action-classes"],
+                "forbidden-action-classes": execution_envelope["forbidden-action-classes"],
+                "status-at-checkpoint": "ACTIVE",
             },
             "verification-status": verification_status,
             "checkpoint-status": "VERIFIED",
@@ -95,6 +123,8 @@ class CheckpointManager:
         approval = approvals[0]
         if approval.get("exact-hash") != checkpoint["contract-hash"]:
             raise CheckpointValidationError("Checkpoint approval does not bind the contract")
+        if approval.get("record-hash") != checkpoint["approval-status"].get("record-hash"):
+            raise CheckpointValidationError("Checkpoint approval record hash mismatch")
         run = self.run_store.get(run_id)
         for key in ("intent-id", "skill-id", "skill-version"):
             if checkpoint.get(key) != run.get(key):
@@ -104,6 +134,32 @@ class CheckpointManager:
         for key in ("adapter-id", "adapter-version"):
             if checkpoint_adapter.get(key) != expected_adapter.get(key):
                 raise CheckpointValidationError(f"Checkpoint adapter {key} mismatch")
+        binding = checkpoint.get("execution-envelope", {})
+        envelope_id = binding.get("envelope-id")
+        if not envelope_id:
+            raise CheckpointValidationError("Checkpoint execution envelope binding is missing")
+        envelope = self.run_store.get_execution_envelope(run_id, envelope_id)
+        expected_envelope = {
+            "envelope-id": envelope["envelope-id"],
+            "record-hash": envelope["record-hash"],
+            "run-id": envelope["run-id"],
+            "intent-id": envelope["intent-id"],
+            "contract-revision-id": envelope["contract-revision-id"],
+            "contract-hash": envelope["contract-hash"],
+            "approved-workspace-root": envelope["approved-workspace-root"],
+            "owner-approval-action-id": envelope["owner-approval-action-id"],
+            "workspace-confirmation-action-id": envelope[
+                "workspace-confirmation-action-id"
+            ],
+            "risk-class": envelope["risk-class"],
+            "allowed-action-classes": envelope["allowed-action-classes"],
+            "forbidden-action-classes": envelope["forbidden-action-classes"],
+            "status-at-checkpoint": "ACTIVE",
+        }
+        if binding != expected_envelope:
+            raise CheckpointValidationError("Checkpoint execution envelope binding mismatch")
+        if envelope.get("owner-approval-action-id") != approval.get("action-id"):
+            raise CheckpointValidationError("Checkpoint envelope approval binding mismatch")
         workspace = Path(run["project-workspace"]).resolve(strict=False)
         for artifact in checkpoint.get("artifact-hashes", []):
             path_value = artifact.get("absolute-path")

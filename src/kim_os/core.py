@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .checkpoints import CheckpointManager
 from .contracts import (
@@ -21,6 +21,7 @@ from .errors import (
     EngineInvocationError,
     ExistingProjectError,
     InvalidTransitionError,
+    RecordIntegrityError,
     WorkspaceBoundaryError,
 )
 from .events import EventLedger
@@ -146,6 +147,40 @@ class KimRuntime:
             self.ledger,
         )
         self.verifier = BootstrapVerifier(adapter)
+        self._progress_observer: Callable[[dict[str, Any]], None] | None = None
+
+    def set_progress_observer(
+        self, observer: Callable[[dict[str, Any]], None] | None
+    ) -> Callable[[dict[str, Any]], None] | None:
+        """Install an ephemeral observer; no progress notification is persisted."""
+
+        previous = self._progress_observer
+        self._progress_observer = observer
+        return previous
+
+    def _notify_progress(
+        self,
+        phase: str,
+        run: dict[str, Any],
+        *,
+        context_id: str | None = None,
+    ) -> None:
+        observer = self._progress_observer
+        if observer is None:
+            return
+        try:
+            observer(
+                {
+                    "phase": phase,
+                    "run-id": run.get("run-id"),
+                    "state": run.get("current-state"),
+                    "engine": self.engine_id,
+                    "context-id": context_id,
+                }
+            )
+        except Exception:
+            # UI observability must never change runtime semantics.
+            return
 
     @classmethod
     def create(
@@ -260,6 +295,8 @@ class KimRuntime:
             "approved-contract-revision-id": None,
             "experimental-approval-action-id": None,
             "execution-envelope-id": None,
+            "last-execution-envelope-id": None,
+            "execution-envelope-effective-status": "INACTIVE",
             "understanding-producer": {
                 "adapter-id": None,
                 "adapter-version": None,
@@ -392,6 +429,9 @@ class KimRuntime:
                 "revision-reason": reason,
             },
         )
+        self._notify_progress(
+            "UNDERSTANDING", run, context_id=context["context-package-id"]
+        )
         result = self.adapter.invoke(
             role="UNDERSTANDING",
             context_package=context,
@@ -487,6 +527,11 @@ class KimRuntime:
         record["record-hash"] = hash_json(record)
         self.run_store.save_contract(run["run-id"], record)
         run["contract-revision-id"] = contract_id
+        # Persist the recovery instruction in the same projection update as the
+        # immutable creation event.  This removes the former crash window where
+        # the ledger proved that a revision existed while the projection still
+        # said START_UNDERSTANDING.
+        run["next-action"] = "FINALIZE_CONTRACT_REVISION"
         run["understanding-producer"] = {
             "adapter-id": self.adapter.adapter_id,
             "adapter-version": self.adapter.adapter_version,
@@ -511,38 +556,86 @@ class KimRuntime:
             },
             contract_revision_id=contract_id,
         )
-        if parent:
-            self._emit(
-                run,
-                "CONTRACT_REVISION_LINKED",
-                actor={"type": "core", "id": "contract-store.experimental.v1"},
-                causation_id=created["event-id"],
-                payload={
-                    "parent-revision-id": parent["contract-revision-id"],
-                    "new-revision-id": contract_id,
-                    "relation": "SUPERSEDING_PROPOSAL",
-                },
-                contract_revision_id=contract_id,
+        return self._finalize_contract_revision(run, record, creation_event=created)
+
+    def _finalize_contract_revision(
+        self,
+        run: dict[str, Any],
+        record: dict[str, Any],
+        *,
+        creation_event: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Project one immutable revision to its deterministic owner/system gate."""
+
+        events = self.ledger.read(run["run-id"], verify=True)
+        creation_events = [
+            event
+            for event in events
+            if event.get("event-type") == "CONTRACT_REVISION_CREATED"
+            and event.get("contract-revision-id") == record["contract-revision-id"]
+            and event.get("payload", {}).get("contract-hash") == record["contract-hash"]
+        ]
+        if len(creation_events) != 1:
+            raise InvalidTransitionError(
+                "Contract finalization requires exactly one immutable creation event"
             )
+        created = creation_event or creation_events[0]
+        parent_id = record.get("parent-revision-id")
+        if parent_id:
+            links = [
+                event
+                for event in events
+                if event.get("event-type") == "CONTRACT_REVISION_LINKED"
+                and event.get("payload", {}).get("new-revision-id")
+                == record["contract-revision-id"]
+            ]
+            if not links:
+                self._emit(
+                    run,
+                    "CONTRACT_REVISION_LINKED",
+                    actor={"type": "core", "id": "contract-store.experimental.v1"},
+                    causation_id=created["event-id"],
+                    payload={
+                        "parent-revision-id": parent_id,
+                        "new-revision-id": record["contract-revision-id"],
+                        "relation": "SUPERSEDING_PROPOSAL",
+                    },
+                    contract_revision_id=record["contract-revision-id"],
+                )
+            elif len(links) != 1:
+                raise InvalidTransitionError("Contract revision has duplicate link evidence")
+
         unresolved = blocking_questions(record["payload"])
         if unresolved:
             run["next-action"] = "ANSWER_DECISIVE_QUESTIONS"
             self.run_store.save_projection(run)
         else:
+            existing_requests = [
+                event
+                for event in self.ledger.read(run["run-id"], verify=True)
+                if event.get("event-type") == "EXPERIMENTAL.APPROVAL_REQUESTED"
+                and event.get("contract-revision-id") == record["contract-revision-id"]
+                and event.get("payload", {}).get("exact-hash") == record["contract-hash"]
+            ]
+            if existing_requests:
+                if len(existing_requests) != 1:
+                    raise InvalidTransitionError("Contract revision has duplicate approval requests")
+                return record
             run["next-action"] = "EXPERIMENTAL_CONTRACT_DECISION"
             self._emit(
                 run,
                 "EXPERIMENTAL.APPROVAL_REQUESTED",
                 actor={"type": "core", "id": "kim-os.experimental.v0.1"},
                 payload={
-                    "subject": contract_id,
+                    "subject": record["contract-revision-id"],
                     "exact-hash": record["contract-hash"],
                     "formal-gate": "NOT_IMPLEMENTED",
                     "notice": "Experimental approval — not cryptographically owner-signed",
                 },
                 to_state="AWAITING_OWNER_APPROVAL",
-                contract_revision_id=contract_id,
+                contract_revision_id=record["contract-revision-id"],
             )
+            self._notify_progress("WAITING_FOR_OWNER", run)
         return record
 
     def _human_input(
@@ -753,6 +846,7 @@ class KimRuntime:
             "allowed-action-classes": list(STANDARD_EXECUTION_ACTIONS),
             "forbidden-action-classes": list(FORBIDDEN_EXECUTION_ACTIONS),
             "owner-approval-action-id": action["action-id"],
+            "workspace-confirmation-action-id": action["action-id"],
             "execution-lifetime": {
                 "starts-at": "APPROVAL_ACCEPTED",
                 "ends-at": "RUN_TERMINAL_OR_REVOKED",
@@ -767,6 +861,8 @@ class KimRuntime:
         envelope["record-hash"] = hash_json(envelope)
         self.run_store.save_execution_envelope(run_id, envelope)
         run["execution-envelope-id"] = envelope_id
+        run["last-execution-envelope-id"] = envelope_id
+        run["execution-envelope-effective-status"] = "ACTIVE"
         self.adapter.configure_execution_profile(envelope)
         # The one action binds both the contract and its exact local write boundary.
         run["workspace-confirmation-action-id"] = action["action-id"]
@@ -779,7 +875,10 @@ class KimRuntime:
             causation_id=action["action-id"],
             payload={
                 "execution-envelope-id": envelope_id,
+                "execution-envelope-record-hash": envelope["record-hash"],
                 "owner-approval-action-id": action["action-id"],
+                "workspace-confirmation-action-id": action["action-id"],
+                "intent-id": run["intent-id"],
                 "contract-revision-id": contract["contract-revision-id"],
                 "contract-hash": contract["contract-hash"],
                 "approved-workspace-root": normalized_target,
@@ -856,16 +955,12 @@ class KimRuntime:
             run["approved-contract-revision-id"] = None
             run["workspace-confirmation-action-id"] = None
         if run.get("execution-envelope-id"):
-            self._emit(
+            self._deactivate_execution_envelope(
                 run,
-                "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
-                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
-                payload={
-                    "execution-envelope-id": run["execution-envelope-id"],
-                    "reason": "CONTRACT_REVISION_REQUESTED",
-                },
+                status="REVOKED",
+                reason="CONTRACT_REVISION_REQUESTED",
+                causation_id=action["action-id"],
             )
-            run["execution-envelope-id"] = None
         previous_workspace = run["project-workspace"]
         if proposed_workspace is not None:
             run["project-workspace"] = str(proposed_workspace)
@@ -922,6 +1017,7 @@ class KimRuntime:
         }
         run["blocker"] = blocker
         run["next-action"] = "CANCEL_OR_SUPERSEDE"
+        self._notify_progress("BLOCKED", run)
         self._emit(
             run,
             "APPROVAL_REJECTED",
@@ -966,17 +1062,12 @@ class KimRuntime:
             payload={"reason": reason, "mode": "EXPERIMENTAL"},
         )
         if run.get("execution-envelope-id"):
-            self._emit(
+            self._deactivate_execution_envelope(
                 run,
-                "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
-                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                status="REVOKED",
+                reason="RUN_CANCELLED",
                 causation_id=action["action-id"],
-                payload={
-                    "execution-envelope-id": run["execution-envelope-id"],
-                    "reason": "RUN_CANCELLED",
-                },
             )
-            run["execution-envelope-id"] = None
         run["next-action"] = "NONE"
         run["ended-at"] = utc_now()
         self._emit(
@@ -997,6 +1088,10 @@ class KimRuntime:
             raise InvalidTransitionError("Workspace confirmation requires APPROVED state")
         target = self.skill.validate_workspace(Path(run["project-workspace"]))
         contract = self.run_store.get_contract(run_id, run["approved-contract-revision-id"])
+        approval = self._approval_for_run(run)
+        intent = self.run_store.get_intent(run_id)
+        envelope_id = new_id("envelope")
+        risk_class = intent["content"].get("risk-level", "STANDARD")
         proposal = {
             "workspace-root": str(target),
             "write-set": [f"{ProjectBootstrapSkill.package_name}/"],
@@ -1004,6 +1099,10 @@ class KimRuntime:
             "git-remote": False,
             "push": False,
             "contract-hash": contract["contract-hash"],
+            "execution-envelope-id": envelope_id,
+            "normal-actions": list(STANDARD_EXECUTION_ACTIONS),
+            "denied-actions": list(FORBIDDEN_EXECUTION_ACTIONS),
+            "risk-class": risk_class,
         }
         action = self._owner_action(
             run=run,
@@ -1012,13 +1111,68 @@ class KimRuntime:
             subject={"type": "WORKSPACE_WRITE_PROPOSAL", "id": str(target)},
             exact_revision=contract["contract-revision-id"],
             exact_hash=hash_json(proposal),
-            scope={"type": "single_action", "id": str(target), "write-set": proposal["write-set"]},
+            scope={
+                "type": "single_action",
+                "id": str(target),
+                "write-set": proposal["write-set"],
+                "execution-envelope-id": envelope_id,
+                "normal-actions": proposal["normal-actions"],
+                "denied-actions": proposal["denied-actions"],
+                "risk-class": risk_class,
+            },
             provenance={"source": "KIM OS Launcher v0.1", "proposal": proposal},
         )
+        envelope = {
+            "envelope-id": envelope_id,
+            "envelope-type": "PREAUTHORIZED_EXECUTION_ENVELOPE",
+            "run-id": run_id,
+            "intent-id": run["intent-id"],
+            "contract-revision-id": contract["contract-revision-id"],
+            "contract-hash": contract["contract-hash"],
+            "approved-workspace-root": str(target),
+            "write-set": proposal["write-set"],
+            "risk-class": risk_class,
+            "allowed-action-classes": list(STANDARD_EXECUTION_ACTIONS),
+            "forbidden-action-classes": list(FORBIDDEN_EXECUTION_ACTIONS),
+            "owner-approval-action-id": approval["action-id"],
+            "workspace-confirmation-action-id": action["action-id"],
+            "execution-lifetime": {
+                "starts-at": "WORKSPACE_CONFIRMATION_ACCEPTED",
+                "ends-at": "RUN_TERMINAL_OR_REVOKED",
+            },
+            "os-elevation": {
+                "status": "NOT_REQUIRED_BY_CURRENT_RUNTIME_PLAN",
+                "scope": None,
+            },
+            "status": "ACTIVE",
+            "created-at": utc_now(),
+        }
+        envelope["record-hash"] = hash_json(envelope)
+        self.run_store.save_execution_envelope(run_id, envelope)
         run["workspace-confirmation-action-id"] = action["action-id"]
+        run["execution-envelope-id"] = envelope_id
+        run["last-execution-envelope-id"] = envelope_id
+        run["execution-envelope-effective-status"] = "ACTIVE"
+        self.adapter.configure_execution_profile(envelope)
         run["git-init-confirmed"] = git_init
         run["next-action"] = "EXECUTE_BOOTSTRAP"
-        self.run_store.save_projection(run)
+        self._emit(
+            run,
+            "PREAUTHORIZED_EXECUTION_ENVELOPE_ACTIVATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={
+                "execution-envelope-id": envelope_id,
+                "execution-envelope-record-hash": envelope["record-hash"],
+                "owner-approval-action-id": approval["action-id"],
+                "workspace-confirmation-action-id": action["action-id"],
+                "intent-id": run["intent-id"],
+                "contract-revision-id": contract["contract-revision-id"],
+                "contract-hash": contract["contract-hash"],
+                "approved-workspace-root": str(target),
+                "risk-class": risk_class,
+            },
+        )
         return action
 
     def change_workspace_proposal(
@@ -1089,13 +1243,105 @@ class KimRuntime:
                 return action
         raise InvalidTransitionError("Exact experimental approval action is missing")
 
-    def _verified_execution_envelope(
-        self, run: dict[str, Any], contract: dict[str, Any], approval: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _deactivate_execution_envelope(
+        self,
+        run: dict[str, Any],
+        *,
+        status: str,
+        reason: str,
+        causation_id: str | None = None,
+    ) -> None:
+        if status not in {"REVOKED", "TERMINATED"}:
+            raise ValueError(f"Unsupported envelope lifecycle status: {status}")
         envelope_id = run.get("execution-envelope-id")
-        if not envelope_id or run["current-state"] in TERMINAL_STATES:
+        if not envelope_id:
+            return
+        event_type = (
+            "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED"
+            if status == "REVOKED"
+            else "PREAUTHORIZED_EXECUTION_ENVELOPE_TERMINATED"
+        )
+        run["last-execution-envelope-id"] = envelope_id
+        run["execution-envelope-id"] = None
+        run["execution-envelope-effective-status"] = status
+        self._emit(
+            run,
+            event_type,
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=causation_id,
+            payload={"execution-envelope-id": envelope_id, "reason": reason},
+        )
+
+    def _execution_envelope_status_at(
+        self, run_id: str, envelope_id: str, *, event_sequence: int | None = None
+    ) -> str:
+        events = self.ledger.read(run_id, verify=True)
+        if event_sequence is not None:
+            events = [event for event in events if event["sequence"] <= event_sequence]
+        lifecycle = [
+            event
+            for event in events
+            if event.get("payload", {}).get("execution-envelope-id") == envelope_id
+            and event.get("event-type")
+            in {
+                "PREAUTHORIZED_EXECUTION_ENVELOPE_ACTIVATED",
+                "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
+                "PREAUTHORIZED_EXECUTION_ENVELOPE_TERMINATED",
+            }
+        ]
+        activations = [
+            event
+            for event in lifecycle
+            if event.get("event-type") == "PREAUTHORIZED_EXECUTION_ENVELOPE_ACTIVATED"
+        ]
+        if len(activations) != 1:
+            raise InvalidTransitionError(
+                "Execution envelope requires exactly one immutable activation event"
+            )
+        status = "ACTIVE"
+        for event in lifecycle:
+            if event["event-type"] == "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED":
+                status = "REVOKED"
+            elif event["event-type"] == "PREAUTHORIZED_EXECUTION_ENVELOPE_TERMINATED":
+                status = "TERMINATED"
+        return status
+
+    def effective_execution_envelope(
+        self, run_id: str, envelope_id: str
+    ) -> dict[str, Any]:
+        envelope = self.run_store.get_execution_envelope(run_id, envelope_id)
+        return {
+            **envelope,
+            "effective-status": self._execution_envelope_status_at(run_id, envelope_id),
+        }
+
+    def _verified_execution_envelope(
+        self,
+        run: dict[str, Any],
+        contract: dict[str, Any],
+        approval: dict[str, Any],
+        *,
+        envelope_id: str | None = None,
+        event_sequence: int | None = None,
+        require_adapter_profile: bool = False,
+    ) -> dict[str, Any]:
+        envelope_id = envelope_id or run.get("execution-envelope-id")
+        if not envelope_id:
             raise InvalidTransitionError("No active preauthorized execution envelope")
+        if event_sequence is None and run["current-state"] in TERMINAL_STATES:
+            raise InvalidTransitionError("A terminal run cannot have an active execution envelope")
         envelope = self.run_store.get_execution_envelope(run["run-id"], envelope_id)
+        persisted_approvals = [
+            action
+            for action in self.approval_store.list_actions(run["run-id"])
+            if action.get("action-id") == approval.get("action-id")
+        ]
+        if len(persisted_approvals) != 1 or persisted_approvals[0] != approval:
+            raise InvalidTransitionError("Execution envelope approval record was substituted")
+        intent = self.run_store.get_intent(run["run-id"])
+        expected_risk = approval.get("scope", {}).get(
+            "risk-class", intent["content"].get("risk-level", "STANDARD")
+        )
         expected = {
             "run-id": run["run-id"],
             "intent-id": run["intent-id"],
@@ -1103,18 +1349,116 @@ class KimRuntime:
             "contract-hash": contract["contract-hash"],
             "approved-workspace-root": run["project-workspace"],
             "owner-approval-action-id": approval["action-id"],
-            "risk-class": approval.get("scope", {}).get("risk-class"),
+            "workspace-confirmation-action-id": run.get("workspace-confirmation-action-id"),
+            "risk-class": expected_risk,
         }
         if any(envelope.get(key) != value for key, value in expected.items()):
             raise InvalidTransitionError("Execution envelope binding mismatch")
+        if (
+            approval.get("run-id") != run["run-id"]
+            or approval.get("intent-id") != run["intent-id"]
+            or approval.get("exact-revision") != contract["contract-revision-id"]
+            or approval.get("exact-hash") != contract["contract-hash"]
+            or approval.get("mode") != "EXPERIMENTAL"
+        ):
+            raise InvalidTransitionError("Execution envelope approval binding mismatch")
+        scope = approval.get("scope", {})
+        if approval.get("action") == "APPROVE_AND_RUN" and (
+            scope.get("execution-envelope-id") != envelope_id
+            or scope.get("approved-workspace-root") != run["project-workspace"]
+            or scope.get("write-set") != [f"{ProjectBootstrapSkill.package_name}/"]
+            or scope.get("normal-actions") != list(STANDARD_EXECUTION_ACTIONS)
+            or scope.get("denied-actions") != list(FORBIDDEN_EXECUTION_ACTIONS)
+        ):
+            raise InvalidTransitionError("Execution envelope owner-approved scope mismatch")
+        if approval.get("action") == "APPROVE":
+            workspace_actions = [
+                action
+                for action in self.approval_store.list_actions(run["run-id"])
+                if action.get("action-id") == run.get("workspace-confirmation-action-id")
+                and action.get("action") == "CONFIRM_WORKSPACE_WRITE"
+            ]
+            if len(workspace_actions) != 1:
+                raise InvalidTransitionError("Execution envelope workspace action is missing")
+            workspace_action = workspace_actions[0]
+            proposal = workspace_action.get("provenance", {}).get("proposal", {})
+            if (
+                workspace_action.get("run-id") != run["run-id"]
+                or workspace_action.get("intent-id") != run["intent-id"]
+                or workspace_action.get("exact-revision")
+                != contract["contract-revision-id"]
+                or proposal.get("execution-envelope-id") != envelope_id
+                or proposal.get("workspace-root") != run["project-workspace"]
+                or proposal.get("write-set")
+                != [f"{ProjectBootstrapSkill.package_name}/"]
+                or proposal.get("normal-actions") != list(STANDARD_EXECUTION_ACTIONS)
+                or proposal.get("denied-actions") != list(FORBIDDEN_EXECUTION_ACTIONS)
+                or proposal.get("risk-class") != expected_risk
+            ):
+                raise InvalidTransitionError(
+                    "Execution envelope workspace approval binding mismatch"
+                )
         if (
             envelope.get("envelope-type") != "PREAUTHORIZED_EXECUTION_ENVELOPE"
             or envelope.get("status") != "ACTIVE"
             or envelope.get("allowed-action-classes") != list(STANDARD_EXECUTION_ACTIONS)
             or envelope.get("forbidden-action-classes") != list(FORBIDDEN_EXECUTION_ACTIONS)
             or envelope.get("write-set") != [f"{ProjectBootstrapSkill.package_name}/"]
+            or envelope.get("execution-lifetime")
+            != {
+                "starts-at": (
+                    "APPROVAL_ACCEPTED"
+                    if approval.get("action") == "APPROVE_AND_RUN"
+                    else "WORKSPACE_CONFIRMATION_ACCEPTED"
+                ),
+                "ends-at": "RUN_TERMINAL_OR_REVOKED",
+            }
         ):
             raise InvalidTransitionError("Execution envelope scope is not canonical")
+        activation = [
+            event
+            for event in self.ledger.read(run["run-id"], verify=True)
+            if event.get("event-type") == "PREAUTHORIZED_EXECUTION_ENVELOPE_ACTIVATED"
+            and event.get("payload", {}).get("execution-envelope-id") == envelope_id
+        ]
+        if (
+            len(activation) != 1
+            or activation[0].get("payload", {}).get("execution-envelope-record-hash")
+            != envelope["record-hash"]
+            or activation[0].get("payload", {}).get("owner-approval-action-id")
+            != approval["action-id"]
+            or activation[0].get("payload", {}).get("workspace-confirmation-action-id")
+            != run.get("workspace-confirmation-action-id")
+        ):
+            raise InvalidTransitionError("Execution envelope activation binding mismatch")
+        if self._execution_envelope_status_at(
+            run["run-id"], envelope_id, event_sequence=event_sequence
+        ) != "ACTIVE":
+            raise InvalidTransitionError("Execution envelope is not effectively ACTIVE")
+        if event_sequence is None and (
+            run.get("execution-envelope-id") != envelope_id
+            or run.get("execution-envelope-effective-status", "ACTIVE") != "ACTIVE"
+        ):
+            raise InvalidTransitionError("Execution envelope projection is not ACTIVE")
+        if require_adapter_profile:
+            expected_profile = {
+                "authority": "KIM_OS",
+                "execution-envelope-id": envelope["envelope-id"],
+                "execution-envelope-record-hash": envelope["record-hash"],
+                "run-id": envelope["run-id"],
+                "intent-id": envelope["intent-id"],
+                "contract-revision-id": envelope["contract-revision-id"],
+                "contract-hash": envelope["contract-hash"],
+                "approved-workspace-root": envelope["approved-workspace-root"],
+                "write-set": envelope["write-set"],
+                "risk-class": envelope["risk-class"],
+                "allowed-action-classes": envelope["allowed-action-classes"],
+                "forbidden-action-classes": envelope["forbidden-action-classes"],
+                "engine-may-broaden-authority": False,
+                "engine-approval-policy": "NO_SECOND_OWNER_LOOP_WITHIN_ENVELOPE",
+            }
+            if self.adapter.execution_profile() != expected_profile:
+                raise InvalidTransitionError("Engine adapter execution profile broadened or mismatched")
         return envelope
 
     def authorize_execution_action(self, run_id: str, action_class: str) -> dict[str, Any]:
@@ -1145,11 +1489,19 @@ class KimRuntime:
         artifacts: list[dict[str, Any]],
         verification_status: str,
     ) -> dict[str, Any]:
+        approval = self._approval_for_run(run)
+        envelope = self._verified_execution_envelope(
+            run, contract, approval, require_adapter_profile=True
+        )
         checkpoint = self.checkpoints.create_verified(
             run=run,
             contract=contract,
+            execution_envelope=envelope,
             artifacts=artifacts,
             verification_status=verification_status,
+        )
+        checkpoint = self.checkpoints.validate(
+            run["run-id"], checkpoint["checkpoint-id"]
         )
         created = self._emit(
             run,
@@ -1167,6 +1519,54 @@ class KimRuntime:
         run["latest-verified-checkpoint-id"] = checkpoint["checkpoint-id"]
         self.run_store.save_projection(run)
         return checkpoint
+
+    def _block_post_execution_integrity_failure(
+        self,
+        run: dict[str, Any],
+        exc: Exception,
+        *,
+        guard: str = "POST_EXECUTION_CHECKPOINT_INTEGRITY",
+    ) -> None:
+        """Persist a safe non-transient outcome after workspace writes."""
+
+        if run.get("current-state") == "BLOCKED":
+            return
+        run["latest-verified-checkpoint-id"] = None
+        blocker = {
+            "blocker-id": new_id("blocker"),
+            "blocker-reason": "POST_EXECUTION_INTEGRITY_FAILURE",
+            "blocked-from-state": run["current-state"],
+            "blocked-at-event-cursor": run["event-cursor"] + 2,
+            "execution-started": True,
+            "verified-checkpoint-id": None,
+            "missing-or-failed-guard": guard,
+            "resolution-condition": (
+                "Preserve workspace evidence and CANCEL or SUPERSEDE; checkpoint resume is refused"
+            ),
+            "error-type": type(exc).__name__,
+            "error": str(exc),
+        }
+        run["blocker"] = blocker
+        run["next-action"] = "CANCEL_OR_SUPERSEDE"
+        failure_event = (
+            "CHECKPOINT_REJECTED"
+            if guard == "POST_EXECUTION_CHECKPOINT_INTEGRITY"
+            else "EXECUTION_GUARD_FAILED"
+        )
+        rejected = self._emit(
+            run,
+            failure_event,
+            actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+            payload={"reason": str(exc), "guard": guard, "post-write": True},
+        )
+        self._emit(
+            run,
+            "RUN_BLOCKED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=rejected["event-id"],
+            payload={"blocker": blocker},
+            to_state="BLOCKED",
+        )
 
     def execute_confirmed(self, run_id: str, *, allow_owned_resume: bool = False) -> dict[str, Any]:
         run = self.run_store.get(run_id)
@@ -1187,8 +1587,11 @@ class KimRuntime:
                 raise InvalidTransitionError("APPROVE_AND_RUN write scope is not the canonical bootstrap set")
             if run.get("workspace-confirmation-action-id") != approval["action-id"]:
                 raise InvalidTransitionError("Single-gate workspace binding is inconsistent")
-            envelope = self._verified_execution_envelope(run, contract, approval)
-            self.adapter.configure_execution_profile(envelope)
+        envelope = self._verified_execution_envelope(run, contract, approval)
+        self.adapter.configure_execution_profile(envelope)
+        self._verified_execution_envelope(
+            run, contract, approval, require_adapter_profile=True
+        )
         if run["current-state"] == "APPROVED":
             run["executor"] = {
                 "adapter-id": "core.project-bootstrap.experimental.v1",
@@ -1280,6 +1683,15 @@ class KimRuntime:
                 to_state="BLOCKED",
             )
             raise
+        try:
+            envelope = self._verified_execution_envelope(
+                run, contract, approval, require_adapter_profile=True
+            )
+        except (InvalidTransitionError, RecordIntegrityError) as exc:
+            self._block_post_execution_integrity_failure(
+                run, exc, guard="PREAUTHORIZED_EXECUTION_ENVELOPE_INTEGRITY"
+            )
+            raise
         artifacts = self._manifest_artifacts(run, manifest)
         run["artifacts"] = artifacts
         run["next-action"] = "VERIFY"
@@ -1290,7 +1702,15 @@ class KimRuntime:
             payload={"manifest-hash": manifest["manifest-hash"], "artifact-count": len(artifacts)},
             artifact_refs=[{"id": item["artifact-id"], "hash": item["sha256"]} for item in artifacts],
         )
-        checkpoint = self._create_checkpoint(run, contract, artifacts, "NOT_STARTED")
+        try:
+            checkpoint = self._create_checkpoint(run, contract, artifacts, "NOT_STARTED")
+        except Exception as exc:
+            self._block_post_execution_integrity_failure(run, exc)
+            if isinstance(exc, CheckpointValidationError):
+                raise
+            raise CheckpointValidationError(
+                f"Post-execution checkpoint creation failed: {exc}"
+            ) from exc
         run["verification-status"] = "RUNNING"
         self._emit(
             run,
@@ -1301,6 +1721,7 @@ class KimRuntime:
         )
         intent = self.run_store.get_intent(run_id)
         chain = self.ledger.verify(run_id)
+        self._notify_progress("VERIFYING", run)
         verification = self.verifier.verify(
             run=run,
             intent=intent,
@@ -1314,7 +1735,17 @@ class KimRuntime:
                 "sequence": chain.sequence,
                 "head-hash": chain.head_hash,
             },
+            execution_envelope=envelope,
         )
+        try:
+            envelope = self._verified_execution_envelope(
+                run, contract, approval, require_adapter_profile=True
+            )
+        except (InvalidTransitionError, RecordIntegrityError) as exc:
+            self._block_post_execution_integrity_failure(
+                run, exc, guard="PREAUTHORIZED_EXECUTION_ENVELOPE_INTEGRITY"
+            )
+            raise
         run["verification-status"] = verification["result"]
         run["verifier"] = verification["verifier"]
         self._emit(
@@ -1333,10 +1764,30 @@ class KimRuntime:
                 "independence-level": verification["verifier"]["independence-level"],
             },
         )
-        receipt = self._issue_receipt(run, contract, checkpoint, verification)
+        try:
+            receipt = self._issue_receipt(
+                run, contract, checkpoint, verification, manifest, approval, envelope
+            )
+        except (
+            InvalidTransitionError,
+            RecordIntegrityError,
+            CheckpointValidationError,
+            OSError,
+            ValueError,
+        ) as exc:
+            self._block_post_execution_integrity_failure(
+                run, exc, guard="RECEIPT_GOVERNING_BINDINGS"
+            )
+            raise
         if verification["result"] == "PASS":
             run["next-action"] = "NONE"
             run["ended-at"] = utc_now()
+            self._deactivate_execution_envelope(
+                run,
+                status="TERMINATED",
+                reason="RUN_COMPLETED",
+                causation_id=receipt["receipt-id"],
+            )
             self._emit(
                 run,
                 "RUN_COMPLETED",
@@ -1381,7 +1832,21 @@ class KimRuntime:
         contract: dict[str, Any],
         checkpoint: dict[str, Any],
         verification: dict[str, Any],
+        manifest: dict[str, Any],
+        approval: dict[str, Any],
+        execution_envelope: dict[str, Any],
     ) -> dict[str, Any]:
+        # Receipt issuance is a fresh authority/integrity boundary.  A prior
+        # execution-start check is not sufficient because immutable evidence
+        # may have been substituted or broadened after workspace writes.
+        execution_envelope = self._verified_execution_envelope(
+            run,
+            contract,
+            approval,
+            envelope_id=execution_envelope["envelope-id"],
+            require_adapter_profile=True,
+        )
+        self.checkpoints.validate(run["run-id"], checkpoint["checkpoint-id"])
         chain = self.ledger.verify(run["run-id"])
         receipt: dict[str, Any] = {
             "receipt-id": new_id("rcpt"),
@@ -1393,6 +1858,15 @@ class KimRuntime:
             "skill-contract-hash": run["skill-contract-hash"],
             "contract-revision-id": contract["contract-revision-id"],
             "contract-hash": contract["contract-hash"],
+            "experimental-approval-action-id": approval["action-id"],
+            "experimental-approval-record-hash": approval["record-hash"],
+            "execution-envelope-id": execution_envelope["envelope-id"],
+            "execution-envelope-record-hash": execution_envelope["record-hash"],
+            "execution-envelope-status-at-verification": "ACTIVE",
+            "execution-envelope-approved-workspace-root": execution_envelope[
+                "approved-workspace-root"
+            ],
+            "execution-envelope-risk-class": execution_envelope["risk-class"],
             "executor": run["executor"],
             "verifier": verification["verifier"],
             "verification-result": verification["result"],
@@ -1406,7 +1880,9 @@ class KimRuntime:
             "owner-result-acceptance": verification["owner-result-acceptance"],
             "criterion-results": verification["criterion-results"],
             "artifact-hashes": run["artifacts"],
+            "bootstrap-manifest-hash": manifest["manifest-hash"],
             "checkpoint-id": checkpoint["checkpoint-id"],
+            "checkpoint-hash": checkpoint["checkpoint-hash"],
             "event-sequence": chain.sequence,
             "event-chain-head": chain.head_hash,
             "findings": verification["findings"],
@@ -1435,6 +1911,103 @@ class KimRuntime:
             },
         )
         return receipt
+
+    def validate_receipt(self, receipt: dict[str, Any]) -> dict[str, Any]:
+        """Revalidate every governing binding named by a v0.1 receipt."""
+
+        supplied = receipt.get("integrity-hash")
+        material = {key: value for key, value in receipt.items() if key != "integrity-hash"}
+        if supplied != hash_json(material):
+            raise RecordIntegrityError("Receipt integrity hash mismatch")
+        run_id = receipt.get("run-id")
+        run = self.run_store.get(run_id)
+        intent = self.run_store.get_intent(run_id)
+        if intent.get("intent-id") != receipt.get("intent-id"):
+            raise InvalidTransitionError("Receipt intent binding mismatch")
+        contract = self.run_store.get_contract(run_id, receipt.get("contract-revision-id"))
+        if contract.get("contract-hash") != receipt.get("contract-hash"):
+            raise InvalidTransitionError("Receipt contract binding mismatch")
+        approvals = [
+            action
+            for action in self.approval_store.list_actions(run_id)
+            if action.get("action-id") == receipt.get("experimental-approval-action-id")
+        ]
+        if len(approvals) != 1:
+            raise InvalidTransitionError("Receipt approval action is missing or ambiguous")
+        approval = approvals[0]
+        if approval.get("record-hash") != receipt.get("experimental-approval-record-hash"):
+            raise InvalidTransitionError("Receipt approval record hash mismatch")
+        envelope = self._verified_execution_envelope(
+            run,
+            contract,
+            approval,
+            envelope_id=receipt.get("execution-envelope-id"),
+            event_sequence=receipt.get("event-sequence"),
+        )
+        if (
+            envelope.get("record-hash")
+            != receipt.get("execution-envelope-record-hash")
+            or receipt.get("execution-envelope-status-at-verification") != "ACTIVE"
+            or envelope.get("approved-workspace-root")
+            != receipt.get("execution-envelope-approved-workspace-root")
+            or envelope.get("risk-class") != receipt.get("execution-envelope-risk-class")
+        ):
+            raise InvalidTransitionError("Receipt execution envelope binding mismatch")
+        events = self.ledger.read(run_id, verify=True)
+        sequence = receipt.get("event-sequence")
+        if (
+            not isinstance(sequence, int)
+            or sequence < 1
+            or sequence > len(events)
+            or events[sequence - 1].get("event-hash") != receipt.get("event-chain-head")
+        ):
+            raise InvalidTransitionError("Receipt event-chain prefix binding mismatch")
+        issuance = [
+            event
+            for event in events
+            if event.get("event-type") == "RECEIPT_ISSUED"
+            and event.get("payload", {}).get("receipt-id") == receipt.get("receipt-id")
+            and event.get("payload", {}).get("integrity-hash")
+            == receipt.get("integrity-hash")
+            and event.get("sequence", 0) > sequence
+        ]
+        if len(issuance) != 1:
+            raise InvalidTransitionError("Receipt issuance event binding is missing or ambiguous")
+        checkpoint = self.checkpoints.validate(run_id, receipt.get("checkpoint-id"))
+        if (
+            checkpoint.get("checkpoint-hash") != receipt.get("checkpoint-hash")
+            or checkpoint.get("execution-envelope", {}).get("record-hash")
+            != envelope.get("record-hash")
+            or checkpoint.get("artifact-hashes") != receipt.get("artifact-hashes")
+        ):
+            raise InvalidTransitionError("Receipt checkpoint binding mismatch")
+        manifest_path = (
+            Path(envelope["approved-workspace-root"])
+            / ProjectBootstrapSkill.package_name
+            / "bootstrap-manifest.json"
+        )
+        try:
+            import json
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RecordIntegrityError(f"Receipt manifest is unavailable: {exc}") from exc
+        manifest_material = {
+            key: value for key, value in manifest.items() if key != "manifest-hash"
+        }
+        if (
+            manifest.get("manifest-hash") != hash_json(manifest_material)
+            or manifest.get("manifest-hash") != receipt.get("bootstrap-manifest-hash")
+            or manifest.get("contract-hash") != contract.get("contract-hash")
+            or manifest.get("workspace-root") != envelope.get("approved-workspace-root")
+        ):
+            raise RecordIntegrityError("Receipt manifest binding mismatch")
+        return {
+            "status": "PASS",
+            "receipt-id": receipt["receipt-id"],
+            "execution-envelope-id": envelope["envelope-id"],
+            "event-sequence": sequence,
+        }
 
     def _verified_resume_records(
         self, run_id: str
@@ -1568,6 +2141,14 @@ class KimRuntime:
                 "next-action": next_action,
                 "reason": "The initial read-only understanding invocation was interrupted",
             }
+        if state == "UNDERSTANDING" and next_action == "FINALIZE_CONTRACT_REVISION":
+            self._verified_current_contract(run, events)
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "The immutable contract exists and its canonical gate projection is pending",
+            }
         if state == "UNDERSTANDING" and next_action == "ANSWER_DECISIVE_QUESTIONS":
             self._verified_current_contract(run, events)
             return {
@@ -1622,6 +2203,15 @@ class KimRuntime:
             else None
         )
         if run["current-state"] == "UNDERSTANDING":
+            if run.get("next-action") == "FINALIZE_CONTRACT_REVISION":
+                contract = self._finalize_contract_revision(run, contract)
+                run = self.run_store.get(run_id)
+                return {
+                    **classification,
+                    "run": run,
+                    "contract": contract,
+                    "requires-human-input": bool(blocking_questions(contract["payload"])),
+                }
             if run.get("next-action") == "GENERATE_REVISED_CONTRACT":
                 parent, input_record, target = self._verified_pending_contract_revision(run, events)
                 contract = self._generate_contract(
@@ -2060,7 +2650,13 @@ class KimRuntime:
             boundary_evidence = self._revalidate_runtime_binding(
                 run=run, intent=intent, required_role="UNDERSTANDING"
             )
-        except (CheckpointValidationError, InvalidTransitionError, OSError, ValueError) as exc:
+        except (
+            CheckpointValidationError,
+            InvalidTransitionError,
+            RecordIntegrityError,
+            OSError,
+            ValueError,
+        ) as exc:
             self._emit(
                 run,
                 "CHECKPOINT_REJECTED",

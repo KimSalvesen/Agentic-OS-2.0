@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .contracts import blocking_questions
 from .core import (
@@ -35,11 +38,96 @@ class ConsoleUI:
         *,
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], None] = print,
+        progress_interval_seconds: float = 12.0,
     ) -> None:
         self.runtime = runtime
         self.input = input_fn
         self.output = output_fn
         self.current_run_id: str | None = None
+        # Even test seams are rate-limited so a slow terminal cannot be flooded.
+        self.progress_interval_seconds = max(0.1, progress_interval_seconds)
+        self._progress_engine_display: str | None = None
+
+    def _progress_line(
+        self, phase: str, elapsed: float, context_id: str | None = None
+    ) -> str:
+        if phase == "VERIFYING":
+            label = "Verifierar — VERIFYING"
+        elif phase == "WAITING_FOR_OWNER":
+            label = "Väntar på ägare — WAITING_FOR_OWNER"
+        elif phase == "BLOCKED":
+            label = "Blockerad — BLOCKED"
+        elif phase == "UNDERSTANDING":
+            label = "Arbetar — UNDERSTANDING"
+        else:
+            label = f"Arbetar — {phase}"
+        if self._progress_engine_display is None:
+            adapter = getattr(self.runtime, "adapter", None)
+            if adapter is not None:
+                self._progress_engine_display = adapter.detect().display_name
+            else:
+                self._progress_engine_display = str(
+                    getattr(self.runtime, "engine_id", "configured engine")
+                )
+        line = (
+            f"{label} | Elapsed: {elapsed:.1f} s | "
+            f"Engine: {self._progress_engine_display}"
+        )
+        if context_id:
+            line += f" | Context: {context_id}"
+        return line
+
+    @contextmanager
+    def _progress(self, phase: str, run_id: str | None = None) -> Iterator[None]:
+        """Display bounded process progress without touching authority or stdin."""
+
+        stopped = threading.Event()
+        state_lock = threading.Lock()
+        progress_state: dict[str, Any] = {"phase": phase, "context-id": None}
+        started = time.monotonic()
+        self.output(self._progress_line(phase, 0.0))
+
+        def observe(update: dict[str, Any]) -> None:
+            if run_id and update.get("run-id") not in {None, run_id}:
+                return
+            with state_lock:
+                progress_state["phase"] = update.get("phase", progress_state["phase"])
+                progress_state["context-id"] = update.get("context-id")
+
+        set_observer = getattr(self.runtime, "set_progress_observer", None)
+        previous_observer = set_observer(observe) if callable(set_observer) else None
+
+        def heartbeat() -> None:
+            while not stopped.wait(self.progress_interval_seconds):
+                try:
+                    with state_lock:
+                        current_phase = str(progress_state["phase"])
+                        context_id = progress_state.get("context-id")
+                    self.output(
+                        self._progress_line(
+                            current_phase,
+                            time.monotonic() - started,
+                            context_id,
+                        )
+                    )
+                except Exception:
+                    # Progress is best-effort UI only.  It must never produce a
+                    # background traceback or influence persistent run state.
+                    return
+
+        worker = threading.Thread(
+            target=heartbeat,
+            name="kim-os-progress",
+            daemon=True,
+        )
+        worker.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            worker.join(timeout=min(1.0, self.progress_interval_seconds + 0.1))
+            if callable(set_observer):
+                set_observer(previous_observer)
 
     @staticmethod
     def render_menu() -> str:
@@ -94,7 +182,7 @@ class ConsoleUI:
         while True:
             line = self.input("> ")
             if line.strip().casefold() == "klar":
-                return "\n".join(lines).strip("\n")
+                return "\n".join(lines)
             lines.append(line)
 
     def start_project(self) -> None:
@@ -120,19 +208,26 @@ class ConsoleUI:
         ]
         self.output("\nSkapar immutable intent och startar separat UNDERSTANDING-context …")
         try:
-            contract = self.runtime.create_project_run(
-                {
-                    "project-purpose": purpose,
-                    "requested-workspace": workspace,
-                    "constraints": constraints,
-                    "actor-label": actor,
-                    "project-name": project_name,
-                    "risk-level": risk,
-                    "desired-engine": engine,
-                    "technical-environment": technical,
-                    "additional-context": context,
-                }
-            )
+            with self._progress("UNDERSTANDING"):
+                contract = self.runtime.create_project_run(
+                    {
+                        "project-purpose": purpose,
+                        "requested-workspace": workspace,
+                        "constraints-raw": constraints_text,
+                        "constraints": constraints,
+                        "constraints-derived": {
+                            "items": constraints,
+                            "source-field": "constraints-raw",
+                            "derivation": "split-lines-then-semicolons-and-trim-items",
+                        },
+                        "actor-label": actor,
+                        "project-name": project_name,
+                        "risk-level": risk,
+                        "desired-engine": engine,
+                        "technical-environment": technical,
+                        "additional-context": context,
+                    }
+                )
         except KeyboardInterrupt:
             created = [
                 run["run-id"]
@@ -224,7 +319,8 @@ class ConsoleUI:
                 if not change:
                     self.output("Ändringstext krävs.")
                     continue
-                contract = self.runtime.request_change(run_id, actor, change)
+                with self._progress("UNDERSTANDING", run_id):
+                    contract = self.runtime.request_change(run_id, actor, change)
                 continue
             if choice == "3":
                 self.runtime.reject_contract(run_id, actor)
@@ -239,7 +335,10 @@ class ConsoleUI:
     def _execute_approved(self, run_id: str, *, allow_owned_resume: bool = False) -> None:
         run = self.runtime.run_store.get(run_id)
         target = run["project-workspace"]
-        result = self.runtime.execute_confirmed(run_id, allow_owned_resume=allow_owned_resume)
+        with self._progress("WORKING", run_id):
+            result = self.runtime.execute_confirmed(
+                run_id, allow_owned_resume=allow_owned_resume
+            )
         receipt = result["receipt"]
         self.output(f"\nResultat: {receipt['verification-result']}")
         self.output(f"Receipt: {receipt['receipt-id']}")
@@ -265,7 +364,8 @@ class ConsoleUI:
             self.output("Ingen workspace-write utfördes. Run är kvar för senare beslut/resume.")
             return
         self.runtime.confirm_workspace(run_id, actor, git_init=git_init)
-        result = self.runtime.execute_confirmed(run_id)
+        with self._progress("WORKING", run_id):
+            result = self.runtime.execute_confirmed(run_id)
         receipt = result["receipt"]
         self.output(f"\nResultat: {receipt['verification-result']}")
         self.output(f"Receipt: {receipt['receipt-id']}")
@@ -332,7 +432,8 @@ class ConsoleUI:
         classification = self.runtime.classify_dispatch(run_id)
         self.output(f"Continue type: {classification['dispatch-type']}")
         if classification["dispatch-type"] == CONTINUE_CURRENT_STATE:
-            outcome = self.runtime.continue_current_state(run_id)
+            with self._progress("WORKING", run_id):
+                outcome = self.runtime.continue_current_state(run_id)
             run = outcome["run"]
             if run["current-state"] == "APPROVED":
                 self._execute_approved(run_id)
@@ -437,6 +538,9 @@ Skill: {receipt['skill-id']}
 Skill version: {receipt['skill-version']}
 Intent: {receipt['intent-id']}
 Contract revision: {receipt['contract-revision-id']}
+Experimental approval: {receipt.get('experimental-approval-action-id', 'LEGACY_UNSPECIFIED')}
+Execution envelope: {receipt.get('execution-envelope-id', 'LEGACY_UNSPECIFIED')}
+Execution envelope hash: {receipt.get('execution-envelope-record-hash', 'LEGACY_UNSPECIFIED')}
 Executor: {receipt['executor']}
 Verifier: {receipt['verifier']}
 Result: {receipt['verification-result']}
@@ -451,6 +555,7 @@ Artifacts:
 Criteria:
 {criteria}
 Checkpoint: {receipt['checkpoint-id']}
+Bootstrap manifest hash: {receipt.get('bootstrap-manifest-hash', 'LEGACY_UNSPECIFIED')}
 Event-chain head: {receipt['event-chain-head']}
 Start: {receipt['start']}
 End: {receipt['end']}

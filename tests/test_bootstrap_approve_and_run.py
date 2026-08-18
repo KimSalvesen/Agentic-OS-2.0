@@ -371,7 +371,8 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
             action["scope"]["runtime-safety-profile"],
         )
         self.assertIn("push", action["scope"]["denied-actions"])
-        envelope_id = runtime.run_store.get(run_id)["execution-envelope-id"]
+        terminal_run = runtime.run_store.get(run_id)
+        envelope_id = terminal_run["last-execution-envelope-id"]
         envelope = runtime.run_store.get_execution_envelope(run_id, envelope_id)
         self.assertEqual("PREAUTHORIZED_EXECUTION_ENVELOPE", envelope["envelope-type"])
         self.assertEqual(run_id, envelope["run-id"])
@@ -385,7 +386,9 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
         profile["allowed-action-classes"].append("remote-push")
         self.assertNotIn("remote-push", runtime.adapter.execution_profile()["allowed-action-classes"])
         self.assertEqual(1, len(calls))
-        self.assertEqual("COMPLETE", runtime.run_store.get(run_id)["current-state"])
+        self.assertEqual("COMPLETE", terminal_run["current-state"])
+        self.assertIsNone(terminal_run["execution-envelope-id"])
+        self.assertEqual("TERMINATED", terminal_run["execution-envelope-effective-status"])
         self.assertTrue((self.base / "single-gate" / "KIM-BOOTSTRAP").is_dir())
 
     def test_execution_envelope_preauthorizes_normal_local_loops_without_new_owner_action(self):

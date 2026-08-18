@@ -46,6 +46,7 @@ class BootstrapVerifier:
         manifest: dict[str, Any],
         checkpoint: dict[str, Any],
         approval: dict[str, Any],
+        execution_envelope: dict[str, Any],
         approval_records: list[dict[str, Any]],
         event_chain: dict[str, Any] | None,
     ) -> list[dict[str, Any]]:
@@ -312,6 +313,64 @@ class BootstrapVerifier:
             )
         )
 
+        envelope_material = {
+            key: value
+            for key, value in execution_envelope.items()
+            if key != "record-hash"
+        }
+        checkpoint_envelope = checkpoint.get("execution-envelope", {})
+        scope = approval.get("scope", {})
+        envelope_ok = (
+            execution_envelope.get("record-hash") == hash_json(envelope_material)
+            and execution_envelope.get("envelope-type")
+            == "PREAUTHORIZED_EXECUTION_ENVELOPE"
+            and execution_envelope.get("status") == "ACTIVE"
+            and execution_envelope.get("run-id") == run.get("run-id")
+            and execution_envelope.get("intent-id") == run.get("intent-id")
+            and execution_envelope.get("contract-revision-id")
+            == contract.get("contract-revision-id")
+            and execution_envelope.get("contract-hash") == contract.get("contract-hash")
+            and execution_envelope.get("approved-workspace-root") == workspace_text
+            and execution_envelope.get("owner-approval-action-id")
+            == approval.get("action-id")
+            and execution_envelope.get("workspace-confirmation-action-id")
+            == run.get("workspace-confirmation-action-id")
+            and checkpoint.get("approval-status", {}).get("record-hash")
+            == approval.get("record-hash")
+            and checkpoint_envelope.get("envelope-id")
+            == execution_envelope.get("envelope-id")
+            and checkpoint_envelope.get("record-hash")
+            == execution_envelope.get("record-hash")
+            and checkpoint_envelope.get("status-at-checkpoint") == "ACTIVE"
+            and not (
+                set(execution_envelope.get("allowed-action-classes", []))
+                & set(execution_envelope.get("forbidden-action-classes", []))
+            )
+            and (
+                approval.get("action") != "APPROVE_AND_RUN"
+                or (
+                    scope.get("execution-envelope-id")
+                    == execution_envelope.get("envelope-id")
+                    and scope.get("normal-actions")
+                    == execution_envelope.get("allowed-action-classes")
+                    and scope.get("denied-actions")
+                    == execution_envelope.get("forbidden-action-classes")
+                )
+            )
+        )
+        results.append(
+            self._criterion(
+                "V-ENVELOPE",
+                "PASS" if envelope_ok else "FAIL",
+                (
+                    "Verification binds the exact active owner-approved execution envelope"
+                    if envelope_ok
+                    else "Execution envelope integrity, scope, or governing binding mismatch"
+                ),
+                [execution_envelope.get("envelope-id", "MISSING")],
+            )
+        )
+
         denied = set(approval.get("scope", {}).get("denied-actions", []))
         required_denials = {"write-outside-approved-root", "push", "remote-mutation", "deploy"}
         bounded_executor = run.get("executor", {}).get("adapter-id") == "core.project-bootstrap.experimental.v1"
@@ -373,6 +432,7 @@ class BootstrapVerifier:
         manifest: dict[str, Any],
         checkpoint: dict[str, Any],
         approval: dict[str, Any],
+        execution_envelope: dict[str, Any],
         approval_records: list[dict[str, Any]],
         event_chain: dict[str, Any],
     ) -> dict[str, Any]:
@@ -382,6 +442,7 @@ class BootstrapVerifier:
             manifest=manifest,
             checkpoint=checkpoint,
             approval=approval,
+            execution_envelope=execution_envelope,
             approval_records=approval_records,
             event_chain=event_chain,
         )
@@ -418,6 +479,7 @@ class BootstrapVerifier:
                 "project-acceptance-criteria-status": PROJECT_ACCEPTANCE_STATUS,
                 "project-acceptance-criteria-note": PROJECT_ACCEPTANCE_NOTE,
                 "checkpoint-id": checkpoint["checkpoint-id"],
+                "execution-envelope": execution_envelope,
                 "manifest": manifest,
                 "artifact-evidence": artifact_evidence,
                 "verification-boundary": "Review evidence only; do not change artifacts or authority.",

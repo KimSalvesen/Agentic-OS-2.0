@@ -121,6 +121,9 @@ class BootstrapVerificationTargetTests(unittest.TestCase):
         manifest = json.loads((package / "bootstrap-manifest.json").read_text(encoding="utf-8"))
         checkpoint = runtime.checkpoint_store.get(run_id, run["latest-verified-checkpoint-id"])
         approval = runtime._approval_for_run(run)
+        envelope = runtime.run_store.get_execution_envelope(
+            run_id, checkpoint["execution-envelope"]["envelope-id"]
+        )
         chain = runtime.ledger.verify(run_id)
         chain_record = (
             {"valid": chain.valid, "sequence": chain.sequence, "head-hash": chain.head_hash}
@@ -133,6 +136,7 @@ class BootstrapVerificationTargetTests(unittest.TestCase):
             manifest=manifest,
             checkpoint=checkpoint,
             approval=approval,
+            execution_envelope=envelope,
             approval_records=runtime.approval_store.list_actions(run_id),
             event_chain=chain_record,
         )
@@ -239,7 +243,10 @@ class BootstrapVerificationTargetTests(unittest.TestCase):
         self.assertEqual("PASS", second["receipt"]["bootstrap-result"])
         self.assertEqual(PROJECT_ACCEPTANCE_STATUS, second["receipt"]["project-acceptance-criteria-status"])
         self.assertEqual(approval_count, len(runtime.approval_store.list_actions(run_id)))
-        self.assertEqual(envelope_id, runtime.run_store.get(run_id)["execution-envelope-id"])
+        terminal_run = runtime.run_store.get(run_id)
+        self.assertIsNone(terminal_run["execution-envelope-id"])
+        self.assertEqual(envelope_id, terminal_run["last-execution-envelope-id"])
+        self.assertEqual("TERMINATED", terminal_run["execution-envelope-effective-status"])
         self.assertEqual(intent_before, intent_path.read_bytes())
         self.assertEqual(contract_before, contract_path.read_bytes())
         self.assertTrue(ledger_path.read_bytes().startswith(ledger_prefix))
