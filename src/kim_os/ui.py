@@ -84,25 +84,24 @@ class ConsoleUI:
         return value or default
 
     def _ask_multiline(self, prompt: str) -> str:
-        """Keep a pasted block in one field; a blank line ends interactively entered text."""
+        """Read free text until KLAR appears by itself, preserving internal whitespace."""
 
-        first = self.input(f"{prompt} (avsluta med tom rad): ")
-        if not first:
-            return ""
-        if "\n" in first or "\r" in first:
-            return "\n".join(line.rstrip() for line in first.splitlines()).strip()
-        lines = [first.rstrip()]
+        self.output(prompt)
+        self.output("Klistra in eller skriv hela beskrivningen.")
+        self.output("Tomrader är tillåtna.")
+        self.output("Skriv KLAR på en egen rad när du är färdig.")
+        lines: list[str] = []
         while True:
-            line = self.input("... ")
-            if not line:
-                return "\n".join(lines).strip()
-            lines.append(line.rstrip())
+            line = self.input("> ")
+            if line.strip().casefold() == "klar":
+                return "\n".join(lines).strip("\n")
+            lines.append(line)
 
     def start_project(self) -> None:
         settings = self.runtime.settings.load()
         known_run_ids = {run["run-id"] for run in self.runtime.run_store.list()}
         purpose = self._ask_multiline("Vad vill du skapa?")
-        if not purpose:
+        if not purpose.strip():
             raise ValueError("Beskriv vad projektet ska åstadkomma")
         default_path = str(Path(settings["default-project-root"]) / "nytt-projekt")
         workspace = self._ask_optional("Var ska projektet ligga?", default_path)

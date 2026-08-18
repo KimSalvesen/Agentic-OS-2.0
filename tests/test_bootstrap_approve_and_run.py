@@ -324,9 +324,9 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
 
     def test_multiline_paste_stays_in_one_field(self):
         runtime = self.runtime()
-        answers = iter(["rad ett\nrad två\nrad tre", "nästa fält"])
+        answers = iter(["rad ett", "", "rad två", "KLAR", "nästa fält"])
         ui = ConsoleUI(runtime, input_fn=lambda _: next(answers), output_fn=lambda _: None)
-        self.assertEqual("rad ett\nrad två\nrad tre", ui._ask_multiline("Text"))
+        self.assertEqual("rad ett\n\nrad två", ui._ask_multiline("Text"))
         self.assertEqual("nästa fält", ui._ask_optional("Nästa"))
 
     def test_keyboard_interrupt_is_reported_without_traceback(self):
