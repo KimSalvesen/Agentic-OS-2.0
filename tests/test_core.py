@@ -308,9 +308,9 @@ class LedgerCheckpointAndResumeTests(RuntimeTestCase):
         with self.assertRaises(EngineInvocationError):
             runtime.create_project_run(self.intent())
         run = runtime.run_store.list()[0]
-        runtime.pre_execution_unblock(
-            run["run-id"], evidence={"engine-available": True}, target_state="UNDERSTANDING"
-        )
+        adapter.fail_invocation = False
+        outcome = runtime.resume_run(run["run-id"])
+        self.assertIsNotNone(outcome["contract"])
         types = [event["event-type"] for event in runtime.ledger.read(run["run-id"])]
         self.assertIn("RUN_UNBLOCKED", types)
         self.assertNotIn("RESUME_REQUESTED", types)

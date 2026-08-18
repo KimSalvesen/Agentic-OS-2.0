@@ -1,0 +1,26 @@
+{
+  "fixture-version": "1.0.0",
+  "source-run-id": "run-78db294f-00c3-400a-9129-3eccb4465109",
+  "source-failure-scenario": "CODEX_STDIN_UTF8",
+  "source-normalized-failure-code": "ENGINE_NONZERO_EXIT",
+  "intent": {
+    "actor-label": "fixture-owner",
+    "constraints": [
+      "local only",
+      "no remote"
+    ],
+    "project-name": "utf8-unblock-fixture",
+    "project-purpose": "Skapa ett litet lokalt UTF-8-testprojekt med å, ä och ö.",
+    "requested-workspace-name": "utf8-unblock-fixture"
+  },
+  "expected-block": {
+    "blocked-from-state": "UNDERSTANDING",
+    "blocker-reason": "ENGINE_UNAVAILABLE",
+    "checkpoint-count": 0,
+    "current-state": "BLOCKED",
+    "execution-started": false,
+    "last-event": "RUN_BLOCKED",
+    "next-action": "RESOLVE_ENGINE_FAILURE",
+    "verified-checkpoint-id": null
+  }
+}

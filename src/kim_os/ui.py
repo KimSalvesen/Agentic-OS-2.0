@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .contracts import blocking_questions
-from .core import KimRuntime
+from .core import (
+    RESUME_CHECKPOINT,
+    RESUME_NOT_RESUMABLE,
+    RESUME_PRE_EXECUTION_UNBLOCK,
+    KimRuntime,
+)
 from .errors import KimOSError
 
 
@@ -361,22 +366,61 @@ Persistent governing memory: DISABLED"""
 
     def resume(self, run_id: str) -> None:
         run = self.runtime.run_store.get(run_id)
-        actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
         if run["current-state"] == "AWAITING_OWNER_APPROVAL":
+            actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
             contract = self.runtime.run_store.get_contract(run_id, run["contract-revision-id"])
             self._decision_loop(run_id, actor, contract)
             return
         if run["current-state"] == "APPROVED":
+            actor = self._ask_optional("Actor label", os.environ.get("USERNAME", "local-owner"))
             if run.get("workspace-confirmation-action-id"):
                 result = self.runtime.execute_confirmed(run_id)
                 self.output(f"Resultat: {result['receipt']['verification-result']}")
             else:
                 self._confirm_and_execute(run_id, actor)
             return
-        resumed = self.runtime.resume_checkpoint(run_id)
-        self.output(f"Checkpoint verifierat. Run återupptagen till {resumed['current-state']}.")
-        result = self.runtime.execute_confirmed(run_id, allow_owned_resume=True)
-        self.output(f"Resultat: {result['receipt']['verification-result']}")
+        classification = self.runtime.classify_resume(run_id)
+        self.output(f"Resume type: {classification['resume-type']}")
+        self.output(f"Previous state: {classification['previous-state']}")
+        if classification.get("blocked-phase"):
+            self.output(f"Blocked phase: {classification['blocked-phase']}")
+        self.output(f"Reason: {classification['reason']}")
+        if classification["resume-type"] == RESUME_NOT_RESUMABLE:
+            self.output("Blocker status: NOT_RESUMABLE")
+            self.runtime.resume_run(run_id)
+            return
+        try:
+            outcome = self.runtime.resume_run(run_id)
+        except (KimOSError, OSError, ValueError):
+            status = "ACTIVE" if classification["resume-type"] == RESUME_PRE_EXECUTION_UNBLOCK else "REFUSED"
+            self.output(f"Blocker status: {status}")
+            raise
+        self.output(f"Blocker status: {outcome['blocker-status']}")
+
+        if classification["resume-type"] == RESUME_PRE_EXECUTION_UNBLOCK:
+            contract = outcome.get("contract")
+            if contract is None:
+                self.output(f"Run återgick säkert till {outcome['run']['current-state']}.")
+                return
+            if blocking_questions(contract["payload"]):
+                self.output(self.render_contract(contract))
+                self.output(
+                    "Understanding contract producerades. Avgörande frågor kräver separat explicit input; "
+                    "ingen approval eller workspace-write genomfördes."
+                )
+                return
+            intent = self.runtime.run_store.get_intent(run_id)
+            actor = intent.get("content", {}).get(
+                "actor-label", os.environ.get("USERNAME", "local-owner")
+            )
+            self._decision_loop(run_id, actor, contract, allow_back=True)
+            return
+
+        if classification["resume-type"] == RESUME_CHECKPOINT:
+            resumed = outcome["run"]
+            self.output(f"Checkpoint verifierat. Run återupptagen till {resumed['current-state']}.")
+            result = self.runtime.execute_confirmed(run_id, allow_owned_resume=True)
+            self.output(f"Resultat: {result['receipt']['verification-result']}")
 
 
 class ProjectBootstrapSkillName:

@@ -13,7 +13,11 @@ from .ui import ConsoleUI
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KIM OS Launcher v0.1 EXPERIMENTAL")
-    parser.add_argument("--resume", metavar="RUN_ID", help="Resume only from stored state/checkpoint")
+    parser.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        help="Continue using verified persistent run evidence (pre-execution unblock or checkpoint resume)",
+    )
     parser.add_argument("--state-root", type=Path, help="Override runtime state root (mainly for tests)")
     parser.add_argument("--mock-e2e", type=Path, metavar="PROJECT_PATH", help=argparse.SUPPRESS)
     parser.add_argument(

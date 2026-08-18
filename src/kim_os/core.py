@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,27 @@ from .verification import BootstrapVerifier
 
 
 TERMINAL_STATES = {"COMPLETE", "FAILED", "CANCELLED", "SUPERSEDED"}
+RESUME_PRE_EXECUTION_UNBLOCK = "PRE_EXECUTION_UNBLOCK"
+RESUME_CHECKPOINT = "CHECKPOINT_RESUME"
+RESUME_NOT_RESUMABLE = "NOT_RESUMABLE"
+RUN_ID_PATTERN = re.compile(r"run-[A-Za-z0-9][A-Za-z0-9-]*\Z")
+SAFE_PRE_EXECUTION_TARGETS = {
+    "INTENT_REGISTERED": "UNDERSTANDING",
+    "UNDERSTANDING": "UNDERSTANDING",
+    "AWAITING_OWNER_APPROVAL": "AWAITING_OWNER_APPROVAL",
+    "APPROVED": "APPROVED",
+    "PLANNED": "APPROVED",
+}
+ENGINE_RESOLUTION_GUARDS = {
+    "UNDERSTANDING_ADAPTER",
+    "CONTRACT_SCHEMA",
+    "ENGINE_CAPABILITY",
+}
+NON_RECOVERABLE_BLOCKERS = {
+    "OWNER_REJECTED_REVISION",
+    "WORKSPACE_WRITE_REJECTED",
+    "WORKSPACE_BOUNDARY_DENIED",
+}
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DRAFT": {"INTENT_REGISTERED", "CANCELLED"},
     "INTENT_REGISTERED": {"UNDERSTANDING", "BLOCKED", "CANCELLED", "SUPERSEDED"},
@@ -351,6 +373,7 @@ class KimRuntime:
                 "blocker-id": new_id("blocker"),
                 "blocker-reason": failure_code,
                 "blocked-from-state": "UNDERSTANDING",
+                "blocked-at-event-cursor": run["event-cursor"] + 1,
                 "execution-started": False,
                 "verified-checkpoint-id": None,
                 "missing-or-failed-guard": "UNDERSTANDING_ADAPTER",
@@ -374,6 +397,7 @@ class KimRuntime:
                 "blocker-id": new_id("blocker"),
                 "blocker-reason": "UNDERSTANDING_SCHEMA_INVALID",
                 "blocked-from-state": "UNDERSTANDING",
+                "blocked-at-event-cursor": run["event-cursor"] + 1,
                 "execution-started": False,
                 "verified-checkpoint-id": None,
                 "missing-or-failed-guard": "CONTRACT_SCHEMA",
@@ -709,6 +733,7 @@ class KimRuntime:
             "blocker-id": new_id("blocker"),
             "blocker-reason": "OWNER_REJECTED_REVISION",
             "blocked-from-state": "AWAITING_OWNER_APPROVAL",
+            "blocked-at-event-cursor": run["event-cursor"] + 2,
             "execution-started": False,
             "verified-checkpoint-id": None,
             "missing-or-failed-guard": "EXPERIMENTAL_CONTRACT_ACCEPTANCE",
@@ -844,6 +869,7 @@ class KimRuntime:
             "blocker-id": new_id("blocker"),
             "blocker-reason": "WORKSPACE_WRITE_REJECTED",
             "blocked-from-state": "APPROVED",
+            "blocked-at-event-cursor": run["event-cursor"] + 1,
             "execution-started": False,
             "verified-checkpoint-id": None,
             "missing-or-failed-guard": "WORKSPACE_WRITE_CONFIRMATION",
@@ -965,7 +991,7 @@ class KimRuntime:
         self._create_checkpoint(run, contract, [], "NOT_STARTED")
         self._emit(
             run,
-            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
+            "AUTHORITY_REVALIDATED",
             actor={"type": "core", "id": "kim-os.experimental.v0.1"},
             payload={
                 "experimental-approval-action-id": approval["action-id"],
@@ -993,6 +1019,7 @@ class KimRuntime:
                 "blocker-id": new_id("blocker"),
                 "blocker-reason": "WORKSPACE_BOUNDARY_DENIED",
                 "blocked-from-state": "RUNNING",
+                "blocked-at-event-cursor": run["event-cursor"] + 1,
                 "execution-started": True,
                 "verified-checkpoint-id": run.get("latest-verified-checkpoint-id"),
                 "missing-or-failed-guard": "WORKSPACE_BOUNDARY",
@@ -1072,6 +1099,7 @@ class KimRuntime:
                 "blocker-id": new_id("blocker"),
                 "blocker-reason": "VERIFICATION_INCONCLUSIVE",
                 "blocked-from-state": "VERIFYING",
+                "blocked-at-event-cursor": run["event-cursor"] + 1,
                 "execution-started": True,
                 "verified-checkpoint-id": checkpoint["checkpoint-id"],
                 "missing-or-failed-guard": "VERIFICATION_EVIDENCE",
@@ -1137,93 +1165,349 @@ class KimRuntime:
         )
         return receipt
 
-    def pre_execution_unblock(
-        self, run_id: str, *, evidence: dict[str, Any], target_state: str
-    ) -> dict[str, Any]:
+    def _verified_resume_records(
+        self, run_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """Load resume authority exclusively from verified persistent records."""
+
+        if not RUN_ID_PATTERN.fullmatch(run_id):
+            raise InvalidTransitionError("Resume refused: invalid run-id")
         run = self.run_store.get(run_id)
-        blocker = run.get("blocker")
-        if run["current-state"] != "BLOCKED" or not blocker:
-            raise InvalidTransitionError("Run is not blocked")
-        if blocker.get("execution-started") or blocker.get("verified-checkpoint-id"):
-            raise InvalidTransitionError("Checkpoint resume is required after execution/checkpoint")
-        if blocker.get("blocker-reason") == "OWNER_REJECTED_REVISION":
-            raise InvalidTransitionError("Rejected revisions can only be cancelled or superseded")
-        safe_targets = {
-            "INTENT_REGISTERED": "UNDERSTANDING",
-            "UNDERSTANDING": "UNDERSTANDING",
-            "AWAITING_OWNER_APPROVAL": "AWAITING_OWNER_APPROVAL",
-            "APPROVED": "APPROVED",
-            "PLANNED": "APPROVED",
+        if run.get("run-id") != run_id:
+            raise InvalidTransitionError("Resume refused: run-id does not match the run record")
+        intent = self.run_store.get_intent(run_id)
+        if intent.get("run-id") != run_id or intent.get("intent-id") != run.get("intent-id"):
+            raise InvalidTransitionError("Resume refused: immutable intent binding mismatch")
+
+        events = self.ledger.read(run_id, verify=True)
+        if not events:
+            raise InvalidTransitionError("Resume refused: the event ledger is empty")
+        projected_state = "DRAFT"
+        for event in events:
+            if event.get("run-id") != run_id or event.get("intent-id") != run.get("intent-id"):
+                raise InvalidTransitionError("Resume refused: event run/intent binding mismatch")
+            if event.get("from-state") != projected_state:
+                raise InvalidTransitionError("Resume refused: event state projection is inconsistent")
+            target = event.get("to-state")
+            if target and target != projected_state:
+                if target not in ALLOWED_TRANSITIONS.get(projected_state, set()):
+                    raise InvalidTransitionError("Resume refused: ledger contains a forbidden transition")
+                projected_state = target
+        if run.get("current-state") != projected_state:
+            raise InvalidTransitionError("Resume refused: run projection does not match the event ledger")
+        if run.get("event-cursor") != len(events):
+            raise InvalidTransitionError("Resume refused: run event cursor does not match the ledger")
+        if run.get("event-chain-head") != events[-1].get("event-hash"):
+            raise InvalidTransitionError("Resume refused: run event-chain head does not match the ledger")
+        if run.get("last-event") != events[-1].get("event-type"):
+            raise InvalidTransitionError("Resume refused: run last-event projection is inconsistent")
+
+        registrations = [event for event in events if event.get("event-type") == "INTENT_REGISTERED"]
+        if len(registrations) != 1:
+            raise InvalidTransitionError("Resume refused: exactly one immutable intent registration is required")
+        if registrations[0].get("payload", {}).get("intent-hash") != intent.get("content-hash"):
+            raise InvalidTransitionError("Resume refused: ledger intent hash does not match immutable intent")
+        return run, intent, events
+
+    @staticmethod
+    def _not_resumable(
+        run: dict[str, Any], reason: str, blocker: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "resume-type": RESUME_NOT_RESUMABLE,
+            "previous-state": run["current-state"],
+            "blocked-phase": blocker.get("blocked-from-state") if blocker else None,
+            "reason": blocker.get("blocker-reason") if blocker else reason,
+            "refusal-reason": reason,
+            "blocker": deepcopy(blocker) if blocker else None,
         }
-        expected = safe_targets.get(blocker["blocked-from-state"])
-        if target_state != expected:
-            raise InvalidTransitionError(f"Safe pre-execution target is {expected}")
-        if not evidence:
-            raise ValueError("Immutable resolution evidence is required")
-        self._emit(
-            run,
-            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
-            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
-            payload={"blocker-id": blocker["blocker-id"], "evidence-hash": hash_json(evidence)},
+
+    def classify_resume(self, run_id: str) -> dict[str, Any]:
+        """Deterministically select PRE_EXECUTION_UNBLOCK, CHECKPOINT_RESUME or NOT_RESUMABLE."""
+
+        run, _, events = self._verified_resume_records(run_id)
+        state = run["current-state"]
+        if state in TERMINAL_STATES:
+            return self._not_resumable(run, f"{state} is terminal")
+
+        execution_events = [event for event in events if event.get("event-type") == "EXECUTION_STARTED"]
+        execution_started = bool(execution_events)
+        checkpoint_records = self.checkpoint_store.list(run_id)
+        verified_checkpoint_ids = {
+            record.get("checkpoint-id")
+            for record in checkpoint_records
+            if record.get("checkpoint-status") == "VERIFIED" and record.get("checkpoint-id")
+        }
+
+        if state != "BLOCKED":
+            checkpoint_id = run.get("latest-verified-checkpoint-id")
+            last_resume = max(
+                (event["sequence"] for event in events if event.get("event-type") == "RUN_RESUMED"),
+                default=0,
+            )
+            last_execution = max((event["sequence"] for event in execution_events), default=0)
+            if state == "PLANNED" and last_resume > last_execution:
+                return self._not_resumable(run, "Run is already safely resumed to PLANNED")
+            if execution_started or checkpoint_id:
+                if not checkpoint_id or checkpoint_id not in verified_checkpoint_ids:
+                    return self._not_resumable(
+                        run, "Execution/checkpoint evidence exists but no verified checkpoint record is available"
+                    )
+                return {
+                    "resume-type": RESUME_CHECKPOINT,
+                    "previous-state": state,
+                    "blocked-phase": state,
+                    "reason": "PROCESS_INTERRUPTED",
+                    "checkpoint-id": checkpoint_id,
+                    "needs-block-record": True,
+                    "blocker": None,
+                }
+            return self._not_resumable(run, "Current state has no defined resume path")
+
+        blocker = run.get("blocker")
+        if not isinstance(blocker, dict):
+            raise InvalidTransitionError("Resume refused: BLOCKED run has no structured blocker")
+        required_blocker_fields = {
+            "blocker-id",
+            "blocker-reason",
+            "blocked-from-state",
+            "execution-started",
+            "verified-checkpoint-id",
+            "missing-or-failed-guard",
+            "resolution-condition",
+        }
+        if required_blocker_fields - blocker.keys():
+            raise InvalidTransitionError("Resume refused: blocker record is incomplete")
+        blocker_matches = [
+            (index, event)
+            for index, event in enumerate(events)
+            if event.get("event-type") == "RUN_BLOCKED"
+            and event.get("payload", {}).get("blocker") == blocker
+        ]
+        if not blocker_matches:
+            raise InvalidTransitionError("Resume refused: blocker projection has no immutable RUN_BLOCKED event")
+        blocker_index, blocker_event = blocker_matches[-1]
+        if blocker_event.get("from-state") != blocker.get("blocked-from-state"):
+            raise InvalidTransitionError("Resume refused: blocked-from-state does not match RUN_BLOCKED")
+        blocked_cursor = blocker.get("blocked-at-event-cursor")
+        if blocked_cursor is not None and blocked_cursor != blocker_event.get("sequence"):
+            raise InvalidTransitionError("Resume refused: blocker event cursor is inconsistent")
+        if any(
+            event.get("event-type") == "RUN_UNBLOCKED"
+            and event.get("payload", {}).get("blocker-id") == blocker.get("blocker-id")
+            for event in events[blocker_index + 1 :]
+        ):
+            raise InvalidTransitionError("Resume refused: active blocker was already unblocked")
+        if bool(blocker.get("execution-started")) != execution_started:
+            raise InvalidTransitionError("Resume refused: execution-started conflicts with the event ledger")
+
+        next_action = run.get("next-action")
+        if not isinstance(next_action, str) or not next_action:
+            raise InvalidTransitionError("Resume refused: next-action is missing")
+        if (
+            blocker["blocker-reason"] in NON_RECOVERABLE_BLOCKERS
+            or next_action == "CANCEL_OR_SUPERSEDE"
+        ):
+            return self._not_resumable(run, "Blocker permits only cancellation or superseding", blocker)
+
+        blocker_checkpoint = blocker.get("verified-checkpoint-id")
+        run_checkpoint = run.get("latest-verified-checkpoint-id")
+        if blocker_checkpoint and run_checkpoint and blocker_checkpoint != run_checkpoint:
+            raise InvalidTransitionError("Resume refused: blocker and run checkpoint references disagree")
+        checkpoint_id = blocker_checkpoint or run_checkpoint
+        if execution_started or checkpoint_id:
+            if not checkpoint_id or checkpoint_id not in verified_checkpoint_ids:
+                return self._not_resumable(
+                    run, "Post-execution resume requires an existing verified checkpoint", blocker
+                )
+            return {
+                "resume-type": RESUME_CHECKPOINT,
+                "previous-state": "BLOCKED",
+                "blocked-phase": blocker["blocked-from-state"],
+                "reason": blocker["blocker-reason"],
+                "checkpoint-id": checkpoint_id,
+                "needs-block-record": False,
+                "blocker": deepcopy(blocker),
+            }
+        if verified_checkpoint_ids:
+            raise InvalidTransitionError(
+                "Resume refused: verified checkpoint files exist without canonical run/blocker references"
+            )
+
+        target = SAFE_PRE_EXECUTION_TARGETS.get(blocker["blocked-from-state"])
+        if target is None:
+            raise InvalidTransitionError("Resume refused: blocked-from-state has no safe pre-execution target")
+        if not (
+            next_action.startswith("RESOLVE_")
+            or next_action in {"ANSWER_DECISIVE_QUESTIONS", "CONTINUE_SAFE_PRE_EXECUTION_PATH"}
+        ):
+            return self._not_resumable(run, "Blocker has no recoverable next-action", blocker)
+        return {
+            "resume-type": RESUME_PRE_EXECUTION_UNBLOCK,
+            "previous-state": "BLOCKED",
+            "blocked-phase": blocker["blocked-from-state"],
+            "reason": blocker["blocker-reason"],
+            "target-state": target,
+            "next-action": next_action,
+            "blocker": deepcopy(blocker),
+        }
+
+    def _revalidate_runtime_binding(
+        self,
+        *,
+        run: dict[str, Any],
+        intent: dict[str, Any],
+        required_role: str,
+    ) -> dict[str, Any]:
+        skill = self.skill_registry.get(run["skill-id"])
+        for key in ("skill-version", "skill-contract-hash"):
+            registry_key = "contract-hash" if key == "skill-contract-hash" else key
+            if run.get(key) != skill.get(registry_key):
+                raise InvalidTransitionError(f"Blocker condition remains active: {key} changed")
+        if skill.get("runtime-status") != "EXPERIMENTAL_ACTIVE":
+            raise InvalidTransitionError("Blocker condition remains active: skill policy is not active")
+        desired_engine = intent.get("content", {}).get("desired-engine")
+        if run.get("engine") != desired_engine or run.get("engine") != self.engine_id:
+            raise InvalidTransitionError("Blocker condition remains active: engine binding mismatch")
+        adapter = self.engines.get(run["engine"])
+        capability = adapter.detect()
+        if capability.status != "AVAILABLE":
+            raise InvalidTransitionError("Blocker condition remains active: engine is unavailable")
+        if capability.implementation_status == "NOT_IMPLEMENTED":
+            raise InvalidTransitionError("Blocker condition remains active: adapter is not implemented")
+        if required_role not in capability.supported_roles:
+            raise InvalidTransitionError(
+                f"Blocker condition remains active: engine lacks {required_role} capability"
+            )
+        return {
+            "run-id": run["run-id"],
+            "intent-id": intent["intent-id"],
+            "intent-content-hash": intent["content-hash"],
+            "skill-id": run["skill-id"],
+            "skill-version": run["skill-version"],
+            "skill-contract-hash": run["skill-contract-hash"],
+            "policy-status": "PASS",
+            "engine-id": capability.engine_id,
+            "engine-status": capability.status,
+            "adapter-id": adapter.adapter_id,
+            "adapter-version": adapter.adapter_version,
+            "client-version": capability.client_version,
+            "required-role": required_role,
+            "capability-status": "SUPPORTED",
+            "free-conversation-history-used": False,
+        }
+
+    def pre_execution_unblock(self, run_id: str) -> dict[str, Any]:
+        classification = self.classify_resume(run_id)
+        if classification["resume-type"] != RESUME_PRE_EXECUTION_UNBLOCK:
+            raise InvalidTransitionError(
+                f"PRE_EXECUTION_UNBLOCK refused: classified as {classification['resume-type']}"
+            )
+        run, intent, _ = self._verified_resume_records(run_id)
+        blocker = classification["blocker"]
+        if blocker["missing-or-failed-guard"] not in ENGINE_RESOLUTION_GUARDS:
+            raise InvalidTransitionError(
+                "Blocker condition remains active: no deterministic resolver exists for this guard"
+            )
+        evidence = self._revalidate_runtime_binding(
+            run=run, intent=intent, required_role="UNDERSTANDING"
         )
+        evidence.update(
+            {
+                "blocker-id": blocker["blocker-id"],
+                "blocker-reason": blocker["blocker-reason"],
+                "resolution-condition": blocker["resolution-condition"],
+                "resolution-status": "RESOLVED",
+            }
+        )
+        revalidated = self._emit(
+            run,
+            "AUTHORITY_REVALIDATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={
+                "blocker-id": blocker["blocker-id"],
+                "authority-status": "NOT_APPLICABLE_PRE_APPROVAL",
+                "policy-status": "PASS",
+                "engine-capability-status": "PASS",
+                "evidence-hash": hash_json(evidence),
+            },
+        )
+        target_state = classification["target-state"]
+        next_actions = {
+            "UNDERSTANDING": "START_UNDERSTANDING",
+            "AWAITING_OWNER_APPROVAL": "EXPERIMENTAL_CONTRACT_DECISION",
+            "APPROVED": "CONFIRM_WORKSPACE_WRITE",
+        }
         run["blocker"] = None
-        run["next-action"] = "CONTINUE_SAFE_PRE_EXECUTION_PATH"
+        run["next-action"] = next_actions[target_state]
         self._emit(
             run,
             "RUN_UNBLOCKED",
             actor={"type": "core", "id": "kim-os.experimental.v0.1"},
-            payload={"blocker-id": blocker["blocker-id"], "resolution-evidence": evidence},
+            causation_id=revalidated["event-id"],
+            payload={
+                "blocker-id": blocker["blocker-id"],
+                "blocker-reason": blocker["blocker-reason"],
+                "blocked-from-state": blocker["blocked-from-state"],
+                "target-state": target_state,
+                "resolution-evidence": evidence,
+            },
             to_state=target_state,
         )
-        return self.run_store.get(run_id)
 
-    def resume_checkpoint(self, run_id: str) -> dict[str, Any]:
-        run = self.run_store.get(run_id)
-        if run["current-state"] in TERMINAL_STATES:
-            raise InvalidTransitionError("Terminal runs cannot be resumed")
-        checkpoint_id = run.get("latest-verified-checkpoint-id")
-        if not checkpoint_id:
-            raise CheckpointValidationError("No verified checkpoint exists; conversation history is insufficient")
-        try:
-            checkpoint = self.checkpoints.validate(run_id, checkpoint_id)
-        except CheckpointValidationError as exc:
+        contract = None
+        if target_state == "UNDERSTANDING":
             self._emit(
                 run,
-                "CHECKPOINT_REJECTED",
-                actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
-                payload={"checkpoint-id": checkpoint_id, "reason": str(exc)},
+                "UNDERSTANDING_STARTED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={
+                    "execution-authority": False,
+                    "mode": "EXPERIMENTAL",
+                    "unblocked-from-blocker-id": blocker["blocker-id"],
+                    "separate-invocation": True,
+                },
             )
-            if run["current-state"] != "BLOCKED":
-                blocker = {
-                    "blocker-id": new_id("blocker"),
-                    "blocker-reason": "CHECKPOINT_INVALID",
-                    "blocked-from-state": run["current-state"],
-                    "execution-started": run["current-state"] in {"RUNNING", "VERIFYING", "VERIFICATION_FAILED"},
-                    "verified-checkpoint-id": checkpoint_id,
-                    "missing-or-failed-guard": "CHECKPOINT_INTEGRITY",
-                    "resolution-condition": "A valid immutable checkpoint is required",
-                }
-                run["blocker"] = blocker
-                run["next-action"] = "CANCEL_OR_SUPERSEDE"
-                self._emit(
-                    run,
-                    "RUN_BLOCKED",
-                    actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
-                    payload={"blocker": blocker},
-                    to_state="BLOCKED",
-                )
-            raise
-        if run["current-state"] != "BLOCKED":
+            parent = None
+            if run.get("contract-revision-id"):
+                parent = self.run_store.get_contract(run_id, run["contract-revision-id"])
+            contract = self._generate_contract(
+                run,
+                parent=parent,
+                human_inputs=[],
+                reason=f"Pre-execution unblock of {blocker['blocker-id']}",
+            )
+        return {
+            **classification,
+            "blocker-status": "RESOLVED",
+            "run": self.run_store.get(run_id),
+            "contract": contract,
+        }
+
+    def resume_checkpoint(self, run_id: str) -> dict[str, Any]:
+        classification = self.classify_resume(run_id)
+        if classification["resume-type"] != RESUME_CHECKPOINT:
+            raise CheckpointValidationError(
+                f"CHECKPOINT_RESUME refused: {classification.get('refusal-reason', classification['resume-type'])}"
+            )
+        run, intent, events = self._verified_resume_records(run_id)
+        checkpoint_id = classification["checkpoint-id"]
+        if classification.get("needs-block-record"):
+            blocked_from = run["current-state"]
             blocker = {
                 "blocker-id": new_id("blocker"),
                 "blocker-reason": "PROCESS_INTERRUPTED",
-                "blocked-from-state": run["current-state"],
-                "execution-started": run["current-state"] in {"RUNNING", "VERIFYING", "VERIFICATION_FAILED"},
+                "blocked-from-state": blocked_from,
+                "blocked-at-event-cursor": run["event-cursor"] + 1,
+                "execution-started": any(
+                    event.get("event-type") == "EXECUTION_STARTED" for event in events
+                ),
                 "verified-checkpoint-id": checkpoint_id,
                 "missing-or-failed-guard": "PROCESS_CONTINUITY",
                 "resolution-condition": "Verified checkpoint and current boundary validation",
             }
             run["blocker"] = blocker
+            run["next-action"] = "RESUME_FROM_CHECKPOINT"
             self._emit(
                 run,
                 "RUN_BLOCKED",
@@ -1231,50 +1515,90 @@ class KimRuntime:
                 payload={"blocker": blocker},
                 to_state="BLOCKED",
             )
-        elif run.get("blocker", {}).get("blocker-reason") == "OWNER_REJECTED_REVISION":
-            raise InvalidTransitionError("Rejected revisions cannot be resumed")
+        else:
+            blocker = run["blocker"]
+
         requested = self._emit(
             run,
             "RESUME_REQUESTED",
             actor={"type": "human", "id": "local-resume-request"},
             payload={"checkpoint-id": checkpoint_id, "free-conversation-history-used": False},
         )
-        self._emit(
+        try:
+            checkpoint = self.checkpoints.validate(run_id, checkpoint_id)
+            boundary_evidence = self._revalidate_runtime_binding(
+                run=run, intent=intent, required_role="UNDERSTANDING"
+            )
+        except (CheckpointValidationError, InvalidTransitionError, OSError, ValueError) as exc:
+            self._emit(
+                run,
+                "CHECKPOINT_REJECTED",
+                actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+                causation_id=requested["event-id"],
+                payload={"checkpoint-id": checkpoint_id, "reason": str(exc)},
+            )
+            raise CheckpointValidationError(str(exc)) from exc
+        verified = self._emit(
             run,
             "CHECKPOINT_VERIFIED",
             actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
             causation_id=requested["event-id"],
             payload={"checkpoint-id": checkpoint_id, "reverification": "PASS"},
         )
-        self._emit(
+        revalidated = self._emit(
             run,
-            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
+            "AUTHORITY_REVALIDATED",
             actor={"type": "core", "id": "kim-os.experimental.v0.1"},
-            payload={"contract-hash": checkpoint["contract-hash"], "formal-authority": "NOT_IMPLEMENTED"},
+            causation_id=verified["event-id"],
+            payload={
+                "checkpoint-id": checkpoint_id,
+                "contract-hash": checkpoint["contract-hash"],
+                "approval-status": "REVALIDATED",
+                "policy-status": "PASS",
+                "boundary-evidence-hash": hash_json(boundary_evidence),
+                "formal-authority": "NOT_IMPLEMENTED",
+            },
         )
-        blocker_id = run.get("blocker", {}).get("blocker-id")
         self._emit(
             run,
             "RUN_UNBLOCKED",
             actor={"type": "core", "id": "kim-os.experimental.v0.1"},
-            payload={"blocker-id": blocker_id, "target-state": "PLANNED"},
+            causation_id=revalidated["event-id"],
+            payload={
+                "blocker-id": blocker["blocker-id"],
+                "blocker-reason": blocker["blocker-reason"],
+                "blocked-from-state": blocker["blocked-from-state"],
+                "target-state": "PLANNED",
+            },
         )
         run["blocker"] = None
-        self._emit(
+        run["next-action"] = "EXECUTE_BOOTSTRAP"
+        resumed = self._emit(
             run,
             "RUN_RESUMED",
             actor={"type": "core", "id": "kim-os.experimental.v0.1"},
             payload={"checkpoint-id": checkpoint_id, "to-state": "PLANNED"},
             to_state="PLANNED",
         )
-        run["next-action"] = "EXECUTE_BOOTSTRAP"
         self._emit(
             run,
             "RUN_PLANNED",
             actor={"type": "core", "id": "core.project-bootstrap.experimental.v1"},
+            causation_id=resumed["event-id"],
             payload={"resume-checkpoint-id": checkpoint_id},
         )
         return self.run_store.get(run_id)
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        classification = self.classify_resume(run_id)
+        if classification["resume-type"] == RESUME_PRE_EXECUTION_UNBLOCK:
+            return self.pre_execution_unblock(run_id)
+        if classification["resume-type"] == RESUME_CHECKPOINT:
+            run = self.resume_checkpoint(run_id)
+            return {**classification, "blocker-status": "RESOLVED", "run": run, "contract": None}
+        raise InvalidTransitionError(
+            f"Resume type: {RESUME_NOT_RESUMABLE}; {classification['refusal-reason']}"
+        )
 
     def active_runs(self) -> list[dict[str, Any]]:
         return [run for run in self.run_store.list() if run.get("current-state") not in TERMINAL_STATES]
