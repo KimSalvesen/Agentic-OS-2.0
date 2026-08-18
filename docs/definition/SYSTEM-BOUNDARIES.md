@@ -1,11 +1,11 @@
 Title: System Boundaries
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar systemets identitet, komponentgränser, kanoniska terminologi, informationslager och v0.1-scope.
 Depends on: OWNER-CONTRACT.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # System Boundaries
@@ -28,7 +28,7 @@ I detta repository är `docs/definition/` normerande när och endast när ägare
 |---|---|---|
 | `core` | Motoroberoende kontrakt, state machines, policytolkning, registries och store-semantik | Motorspecifika prompts, hooks eller deployment |
 | `ui` | Insamling och visning av intent, approvals, status, evidence och receipts | Authority, policy, skillsemantik eller egna backendregler |
-| `adapter` | Rendering, invocation, capability mapping, normalisering och motorprovenance | Central semantik, authority eller gate-bypass |
+| `adapter` | Rollbunden `UNDERSTANDING`, `EXECUTION` eller `VERIFICATION` rendering/invocation, capability mapping, normalisering och motorprovenance | Central semantik, authority eller gate-bypass; understanding är aldrig execution approval |
 | `module` | Versionslåst, avgränsad förmåga via uttryckligt kontrakt | Fundament, implicit authority eller ägarskap över core |
 | `project` | Egen workspace-data, lokala mål och konsumtion av godkända skills | Ändring av systemets centrala kontrakt genom lokal konfiguration |
 | `external_service` | Extern funktion eller data enligt capability och policy | Automatisk authority eller förtroende utan evidence |
@@ -45,7 +45,7 @@ Följande logiska kärnkomponenter är gemensamma för Launcher och ett framtida
 - `Approval Store`: explicita beslut, approval-status och authority-referenser;
 - `Event Ledger`: append-only sekvens av kanoniska events;
 - `Receipt Store`: immutable verification receipts och deras provenance;
-- `Memory Store`: typed memory records enligt [MEMORY-MODEL.md](MEMORY-MODEL.md).
+- `Memory Store`: typed memory records enligt [MEMORY-MODEL.md](MEMORY-MODEL.md); `STANDARD` är endast mirror/index/reference till canonical source definition och activation authority.
 
 Detta definition packet definierar endast semantiken. Ingen store, databas eller runtime skapas här.
 
@@ -63,6 +63,8 @@ Ett UI FÅR:
 - visa run-status, väntande approvals och receipts;
 - vidarebefordra explicita ägarbeslut.
 
+Approval-UI MÅSTE återge `Godkänn` som `APPROVE`, `Ändra` som `REQUEST_CHANGE`, `Avvisa` som `REJECT` och `Avbryt` som `CANCEL`. UI får inte slå samman, förvälja eller tyst omtolka dessa beslut.
+
 Ett UI FÅR INTE:
 
 - ändra skill-kontrakt eller policy;
@@ -73,7 +75,7 @@ Ett UI FÅR INTE:
 
 ## 5. Skill- och navigationsseparation
 
-Körbara arbetsval kommer endast från `Skill Registry`. I v0.1 finns exakt ett aktivt arbetsval:
+Körbara arbetsval kommer endast från `Skill Registry`. I avsedd v0.1-runtime finns exakt ett active arbetsval, men i detta `DRAFT` packet är det fortfarande `PROPOSED — NOT ACTIVE`:
 
 `Starta nytt projekt` → `project.bootstrap.v1`
 
@@ -88,7 +90,7 @@ En `navigation action` är inte en skill, skapar inte en run och skapar inte aut
 
 ## 6. Motorer, adapters och moduler
 
-Claude, Codex och Grok är utbytbara `engine`-identiteter. En engine har ingen systemauthority. Den FÅR rapportera observationer, claims, assumptions, förslag, resultat och verification data, men outputen skapar aldrig automatiskt authority.
+Claude, Codex och Grok är utbytbara `engine`-identiteter. En engine har ingen systemauthority. Den FÅR rapportera observationer, claims, assumptions, förslag, resultat och verification data, men outputen skapar aldrig automatiskt authority. Före runtime kan vanliga manuella klienter användas endast som `PRE_RUNTIME_MANUAL_EVALUATION` research/evidence; det är varken adapterimplementation, runtime eller conformance för framtida kod.
 
 `ClaudeToolkit` äger endast Claude-specifik implementation, deployment, hooks, verktyg och adapterbeteende. Det är en modul och inte authority-källa.
 
@@ -117,6 +119,7 @@ Följande betydelser är kanoniska för hela packet. Detaljerade state machines 
 - `run`: en spårbar instans av ett skill-kontrakt för ett intent, med egen state, provenance och eventsekvens.
 - `skill`: ett versionerat, motoroberoende, körbart arbetskontrakt i `Skill Registry`.
 - `adapter`: en versionerad motorbrygga som implementerar ett centralt skill-kontrakt utan att ändra dess semantik.
+- `adapter context role`: en explicit `UNDERSTANDING`, `EXECUTION` eller `VERIFICATION`-roll med egna required/null-fält och guards; rollval skapar inte authority.
 - `contract revision`: en immutable version av förståelsekontraktet för ett visst intent och run.
 - `approval`: ett explicit, scope- och versionsbundet beslut från en aktör med giltig authority.
 - `authority`: verifierbar rätt att fatta en bestämd beslutstyp inom ett bestämt scope och en bestämd tid/version.
@@ -132,6 +135,9 @@ Följande betydelser är kanoniska för hela packet. Detaljerade state machines 
 - `navigation action`: en authority-fri UI-handling som öppnar en systemvy eller avslutar UI:t utan att vara en skill.
 - `engine`: en utbytbar exekveringsmotor utan systemauthority.
 - `understanding contract`: den användargranskade kontraktsrevision som binder tolkad avsikt, scope, frågor, antaganden, defaults, risk och acceptanskriterier före execution approval.
+- `supplemental human input`: senare mänsklig input efter original intent, registrerad immutable med actor, run/intent, source context, content hash, causation och användande contract revision.
+- `pre-execution unblock`: checkpoint-fri upplösning av ett block innan execution eller verified checkpoint finns; återgår endast till säker pre-execution state.
+- `checkpoint resume`: återupptagning efter påbörjad execution eller verified checkpoint, med checkpoint/integrity/authority validation och väg via `PLANNED` samt ny `EXECUTION_STARTED`.
 - `evidence`: identifierbart underlag som kan stödja eller motsäga ett claim; evidence är inte i sig authority.
 
 Andra dokument MÅSTE använda dessa betydelser och FÅR endast precisera sina egna ansvarsområden.
@@ -143,7 +149,7 @@ Definition scope för v0.1 omfattar:
 - de elva normerande dokumenten i detta packet;
 - det logiska gränssnittet `KIM OS Launcher v0.1`;
 - ett `Navigation Manifest` med fyra navigation actions;
-- den enda aktiva skillen `project.bootstrap.v1`;
+- den enda för v0.1 avsedda active skillen `project.bootstrap.v1`, fortfarande `PROPOSED` i detta draft;
 - den första vertikala kedjan från intent till receipt och avslutande run-status;
 - en separat, valfri authority-gate för persistent memory;
 - kontraktsprofiler för Claude-, Codex- och Grok-adapters;

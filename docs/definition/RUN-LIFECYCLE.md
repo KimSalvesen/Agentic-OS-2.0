@@ -1,11 +1,11 @@
 Title: Run Lifecycle
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Är kanonisk plats för run-state-maskinen, eventtaxonomin, contract revision, checkpoints, verification och receipts.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md; MEMORY-MODEL.md; SKILL-CONTRACT.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Run Lifecycle
@@ -34,7 +34,7 @@ Ingen transition får passera en required approval-, authority-, capability-, ch
 | `AWAITING_MEMORY_APPROVAL` | Verifierat resultat finns och ett separat persistent memory proposal väntar; används inte i Vertical Slice 001 |
 | `COMPLETE` | Skillresultat har verification `PASS`, receipt finns och run är avslutad |
 | `FAILED` | Run kan inte slutföras inom godkänt kontrakt; ny retry kräver ny run |
-| `BLOCKED` | Run kan inte fortsätta säkert förrän ett identifierat villkor löses |
+| `BLOCKED` | Run kan inte fortsätta säkert förrän ett identifierat villkor löses; blocker-id, reason, `blocked-from-state` och om execution/checkpoint finns bevaras |
 | `CANCELLED` | Giltig cancellation/stop har avslutat run utan completion |
 | `SUPERSEDED` | En icke-terminal run har ersatts av en uttryckligen länkad ny run |
 
@@ -56,13 +56,13 @@ Endast följande transitions är tillåtna:
 | `VERIFYING` | `COMPLETE`, `VERIFICATION_FAILED`, `AWAITING_MEMORY_APPROVAL`, `FAILED`, `BLOCKED`, `CANCELLED` |
 | `VERIFICATION_FAILED` | `PLANNED`, `UNDERSTANDING`, `FAILED`, `BLOCKED`, `CANCELLED`, `SUPERSEDED` |
 | `AWAITING_MEMORY_APPROVAL` | `COMPLETE`, `BLOCKED`, `CANCELLED` |
-| `BLOCKED` | `UNDERSTANDING`, `AWAITING_OWNER_APPROVAL`, `PLANNED`, `VERIFYING`, `AWAITING_MEMORY_APPROVAL`, `FAILED`, `CANCELLED`, `SUPERSEDED` |
+| `BLOCKED` | `UNDERSTANDING`, `AWAITING_OWNER_APPROVAL`, `APPROVED`, `PLANNED`, `FAILED`, `CANCELLED`, `SUPERSEDED` |
 | `COMPLETE` | inga |
 | `FAILED` | inga |
 | `CANCELLED` | inga |
 | `SUPERSEDED` | inga |
 
-En same-state activity, exempelvis `RUNNING` progress eller ny artifact inom `RUNNING`, är inte en state transition men MÅSTE fortfarande emit event när eventtaxonomin kräver det.
+En same-state activity, exempelvis `RUNNING` progress eller ny artifact inom `RUNNING`, är inte en state transition men MÅSTE fortfarande emit event när eventtaxonomin kräver det. `BLOCKED`-utgångarna begränsas ytterligare av avsnitt 12: pre-execution unblock får endast återgå enligt den explicita safe-state-matrisen, checkpoint resume går endast till `PLANNED`, och rejection-block får endast gå till `CANCELLED` eller `SUPERSEDED`.
 
 ## 4. Förbjudna transitions
 
@@ -73,7 +73,9 @@ Alla transitions som inte uttryckligen listas ovan är förbjudna. Särskilt fö
 - `APPROVED` direkt till `RUNNING`;
 - `RUNNING` direkt till `COMPLETE`;
 - `VERIFICATION_FAILED` direkt till `COMPLETE`;
-- `BLOCKED` direkt till `RUNNING` utan verifierat checkpoint, authority revalidation och `PLANNED`;
+- `BLOCKED` direkt till `RUNNING` under alla omständigheter;
+- pre-execution unblock som kräver ett checkpoint som ännu inte kan finnas, eller som hoppar över kvarvarande approval/planning guards;
+- checkpoint resume till någon annan state än `PLANNED` eller utan ny efterföljande `EXECUTION_STARTED`;
 - någon transition ut ur ett terminalt state;
 - transition baserad enbart på fri conversation history;
 - transition som muterar en approved contract revision.
@@ -90,6 +92,11 @@ current-state: <canonical run state>
 contract-revision-id: <current revision>
 approved-contract-revision-id: <revision or null>
 authority-snapshot-id: <snapshot or null>
+understanding-producer:
+  adapter-id: <adapter-id or null>
+  adapter-version: <version or null>
+  engine-identity: <identity/version or null>
+  context-package-id: <context id or null>
 executor:
   adapter-id: <adapter-id or null>
   adapter-version: <version or null>
@@ -109,7 +116,7 @@ updated-at: <timestamp derived from events>
 
 `updated-at` och `current-state` är projections; deras lagringsrepresentation är inte authority.
 
-## 6. Fyrtio kanoniska event types
+## 6. Fyrtiotvå kanoniska event types
 
 | # | `event-type` | Betydelse |
 |---:|---|---|
@@ -124,8 +131,8 @@ updated-at: <timestamp derived from events>
 | 9 | `APPROVAL_INVALIDATED` | Tidigare approval blev ogiltigt av version/scope/authority-ändring |
 | 10 | `AUTHORITY_SNAPSHOT_CAPTURED` | Immutable authority snapshot skapades |
 | 11 | `RUN_PLANNED` | Execution plan bands till approved revision |
-| 12 | `ADAPTER_SELECTED` | Executor adapter/version/engine identity valdes |
-| 13 | `VERIFIER_SELECTED` | Verifier adapter/version/engine/context/level valdes |
+| 12 | `ADAPTER_SELECTED` | Adapter/version/engine identity valdes med explicit `selection-role: UNDERSTANDING | EXECUTION` |
+| 13 | `VERIFIER_SELECTED` | Verifier adapter/version/engine/context/level valdes med `selection-role: VERIFICATION` |
 | 14 | `EXECUTION_STARTED` | Godkänd execution invocation började |
 | 15 | `RUN_PROGRESS_RECORDED` | Material progress eller attempt-status registrerades |
 | 16 | `CHECKPOINT_CREATED` | Checkpoint candidate skapades |
@@ -153,6 +160,8 @@ updated-at: <timestamp derived from events>
 | 38 | `AUTHORITY_REVALIDATED` | Authority kontrollerades mot aktuell revocation/policy/version |
 | 39 | `CHECKPOINT_REJECTED` | Checkpoint kunde inte verifieras och fick inte användas |
 | 40 | `STOP_APPLIED` | Giltigt stop-beslut applicerades på run/scope |
+| 41 | `CHANGE_REQUESTED` | Explicit `REQUEST_CHANGE` registrerades mot exakt proposal/revision utan approval eller reject |
+| 42 | `HUMAN_INPUT_RECORDED` | Supplemental human input registrerades immutable med provenance och revision binding |
 
 Andra dokument FÅR referera dessa event types men FÅR INTE ge dem alternativ betydelse. Nya event types kräver ny version av detta dokument.
 
@@ -168,7 +177,7 @@ run-id: <run-id>
 sequence: <strictly increasing integer>
 occurred-at: <timestamp>
 recorded-at: <timestamp>
-actor-type: owner | delegate | core | ui | adapter | engine | verifier | tool
+actor-type: owner | delegate | human | core | ui | adapter | engine | verifier | tool
 actor-id: <identity>
 causation-id: <event/decision/invocation id or null>
 correlation-id: <intent-id>
@@ -194,10 +203,12 @@ Sequence MÅSTE vara monoton per run. Ett event FÅR inte raderas eller muteras;
 | `INTENT_REGISTERED → UNDERSTANDING` | `UNDERSTANDING_STARTED` |
 | `UNDERSTANDING → AWAITING_OWNER_APPROVAL` | `CONTRACT_REVISION_CREATED`, vid revision även `CONTRACT_REVISION_LINKED`, därefter `APPROVAL_REQUESTED` |
 | `AWAITING_OWNER_APPROVAL → APPROVED` | `APPROVAL_GRANTED`, `AUTHORITY_SNAPSHOT_CAPTURED` |
-| `AWAITING_OWNER_APPROVAL → UNDERSTANDING` | `APPROVAL_REJECTED`, `UNDERSTANDING_STARTED` |
-| `APPROVED/PLANNED/VERIFICATION_FAILED → UNDERSTANDING` | `APPROVAL_INVALIDATED`, `UNDERSTANDING_STARTED` |
-| `APPROVED → PLANNED` | `RUN_PLANNED`, `ADAPTER_SELECTED`, `VERIFIER_SELECTED` |
-| `PLANNED → RUNNING` | `AUTHORITY_REVALIDATED`, `EXECUTION_STARTED` |
+| `AWAITING_OWNER_APPROVAL → UNDERSTANDING` för `REQUEST_CHANGE` | `HUMAN_INPUT_RECORDED` för change reason, `CHANGE_REQUESTED`, `UNDERSTANDING_STARTED`; därefter krävs ny `CONTRACT_REVISION_CREATED` och `CONTRACT_REVISION_LINKED` |
+| `AWAITING_OWNER_APPROVAL → BLOCKED` för `REJECT` | `APPROVAL_REJECTED`, `RUN_BLOCKED` med reason `OWNER_REJECTED_REVISION` |
+| `APPROVED/PLANNED/VERIFICATION_FAILED → UNDERSTANDING` för `REQUEST_CHANGE` | `HUMAN_INPUT_RECORDED`, `CHANGE_REQUESTED`, `APPROVAL_INVALIDATED`, `UNDERSTANDING_STARTED` |
+| `APPROVED/PLANNED/VERIFICATION_FAILED → UNDERSTANDING` för annan verifierad material contract invalidation | `APPROVAL_INVALIDATED`, `UNDERSTANDING_STARTED`; därefter ny linked revision och nytt approval |
+| `APPROVED → PLANNED` | `ADAPTER_SELECTED(selection-role: EXECUTION)`, `VERIFIER_SELECTED(selection-role: VERIFICATION)`, `RUN_PLANNED` |
+| `PLANNED → RUNNING` | `CHECKPOINT_CREATED`, `CHECKPOINT_VERIFIED`, `AUTHORITY_REVALIDATED`, `EXECUTION_STARTED` |
 | `RUNNING → VERIFYING` | `EXECUTION_FINISHED`, `CHECKPOINT_CREATED`, `CHECKPOINT_VERIFIED`, `VERIFICATION_STARTED` |
 | `VERIFYING → COMPLETE` | `VERIFICATION_COMPLETED(PASS)`, `RECEIPT_ISSUED`, `RUN_COMPLETED` |
 | `VERIFYING → VERIFICATION_FAILED` | `VERIFICATION_COMPLETED(FAIL)`, `RECEIPT_ISSUED`, `VERIFICATION_FAILED` |
@@ -205,13 +216,20 @@ Sequence MÅSTE vara monoton per run. Ett event FÅR inte raderas eller muteras;
 | `VERIFYING → AWAITING_MEMORY_APPROVAL` | `VERIFICATION_COMPLETED(PASS)`, `RECEIPT_ISSUED`, `MEMORY_PROPOSED`, `MEMORY_APPROVAL_REQUESTED` |
 | `AWAITING_MEMORY_APPROVAL → COMPLETE` | `MEMORY_APPROVED` eller `MEMORY_REJECTED`, därefter `RUN_COMPLETED` |
 | `VERIFICATION_FAILED → PLANNED` | `RETRY_REQUESTED`, `RETRY_STARTED`, `RUN_PLANNED` |
-| allowed source `→ BLOCKED` | `RUN_BLOCKED` |
-| `BLOCKED →` resumable state | `RESUME_REQUESTED`, `CHECKPOINT_VERIFIED`, `AUTHORITY_REVALIDATED`, `RUN_UNBLOCKED`, `RUN_RESUMED` |
+| allowed source `→ BLOCKED` | `RUN_BLOCKED` med blocker-id, blocker reason, `blocked-from-state`, execution-started flag och checkpoint status |
+| `BLOCKED →` safe pre-execution state via `PRE_EXECUTION_UNBLOCK` | verifierad resolution evidence, `AUTHORITY_REVALIDATED` när relevant, därefter `RUN_UNBLOCKED`; inga resume events eller checkpoint krävs |
+| `BLOCKED → PLANNED` via `CHECKPOINT_RESUME` | `RESUME_REQUESTED`, ny `CHECKPOINT_VERIFIED`, integrity evidence, `AUTHORITY_REVALIDATED`, `RUN_UNBLOCKED`, `RUN_RESUMED`, `RUN_PLANNED` |
 | allowed source `→ FAILED` | `RUN_FAILED` |
 | allowed source `→ CANCELLED` | `RUN_CANCEL_REQUESTED`, vid stop `STOP_APPLIED`, därefter `RUN_CANCELLED` |
 | allowed source `→ SUPERSEDED` | `RUN_SUPERSEDED` med replacement run-id |
 
 State transition och events MÅSTE committas atomiskt i framtida runtime semantics, men detta packet implementerar ingen store.
+
+### 8.1 Deterministisk pre-approval understanding path
+
+Efter `INTENT_REGISTERED` går run via `UNDERSTANDING_STARTED` till `UNDERSTANDING`. Där FÅR core registrera `ADAPTER_SELECTED(selection-role: UNDERSTANDING)` och skapa ett rollkorrekt context package enligt [ADAPTER-CONTRACT.md](ADAPTER-CONTRACT.md). Invocationen kräver inte `GATE_UNDERSTANDING_APPROVAL`, är read/interpret/generate-only, saknar execution authority och får endast producera ett contract proposal med adapter/engine/context provenance. Selection, invocation och output får aldrig återanvändas som execution approval.
+
+Supplemental human input registreras med `HUMAN_INPUT_RECORDED`. Så länge en blocking decisive question saknar explicit svar eller ett tillåtet synligt reversible default stannar run i `UNDERSTANDING` eller går via `RUN_BLOCKED` till `BLOCKED`; inget `APPROVAL_REQUESTED` får registreras. När fråge/default-guard och contract completeness passerar registreras `CONTRACT_REVISION_CREATED` och därefter `APPROVAL_REQUESTED`, vilket för run till `AWAITING_OWNER_APPROVAL`. Execution kan inte nås från denna path utan separat explicit `APPROVAL_GRANTED`, authority snapshot, planning, execution selection och pre-execution checkpoint.
 
 ## 9. Contract revision och approval invalidation
 
@@ -223,10 +241,51 @@ Varje understanding contract revision MÅSTE innehålla:
 - author/producer identity och timestamp;
 - full immutable contract payload;
 - `contract-hash`;
+- `human-input-refs` till varje supplemental human input som används;
+- varje decisive question med `blocking: true | false` och eventuell tillåten reversible-default reference;
 - status `PROPOSED`, `APPROVED`, `REJECTED`, `INVALIDATED` eller `SUPERSEDED`;
 - approval reference när approved.
 
-När owner väljer `Ändra` MÅSTE run återgå till `UNDERSTANDING`. Systemet skapar ny revision, bevarar föregående, registrerar relation och reason samt kräver nytt explicit approval.
+När owner väljer `Ändra` MÅSTE decision value vara `REQUEST_CHANGE`, change reason registreras som `HUMAN_INPUT_RECORDED` omedelbart före `CHANGE_REQUESTED`, och run återgå till `UNDERSTANDING`. Systemet skapar ny revision, bevarar föregående, registrerar relation och reason samt kräver nytt explicit approval. Ett tidigare relevant approval invalidated. `REQUEST_CHANGE` FÅR inte registreras som `APPROVAL_REJECTED`.
+
+`CHANGE_REQUESTED` MÅSTE minst bära denna entydiga payload:
+
+```yaml
+decision-id: <explicit APPROVAL_DECISION id>
+decision-value: REQUEST_CHANGE
+subject-contract-revision-id: <exact current revision id>
+subject-contract-hash: <exact current revision hash>
+requested-by: <verified owner/delegate identity>
+change-reason-input-id: <HUMAN_INPUT_RECORDED input id>
+requested-new-revision-id: <preallocated successor revision id>
+approval-ids-to-invalidate: [<relevant prior approval ids, empty if none>]
+requested-at: <timestamp>
+target-state: UNDERSTANDING
+```
+
+Andra values eller saknad exact subject/hash ger schema failure och inget change request.
+
+När owner väljer `Avvisa` MÅSTE decision value vara `REJECT` mot exakt revision, `APPROVAL_REJECTED` och `RUN_BLOCKED(reason: OWNER_REJECTED_REVISION)` registreras och run stanna i rejection-block. Blocker recordets resolution condition är explicit `CANCEL` eller `SUPERSEDE`, aldrig `RUN_UNBLOCKED`. Därifrån är endast explicit `CANCEL` till `CANCELLED` eller explicit superseding till `SUPERSEDED` tillåtet; fortsatt revisionsarbete kräver en ny explicit länkad run och får aldrig antas från reject. `Avbryt` är alltid separat `CANCEL` och följer cancellation-events i avsnitt 10.
+
+### 9.1 Supplemental human input
+
+Original intent förblir immutable. Varje senare mänskligt svar, decisive-question-svar eller change instruction som påverkar en contract revision MÅSTE registreras med `HUMAN_INPUT_RECORDED` och minst följande payload innan eller atomiskt med revisionen:
+
+```yaml
+input-id: input-<unique>
+actor-identity: <verified or explicitly identified human identity>
+run-id: <run-id>
+intent-id: <intent-id>
+received-at: <timestamp>
+source-context-id: <ui/session/form context id>
+question-id: <decisive question id or null>
+content: <immutable content or protected content reference>
+content-hash: <hash>
+causation-or-reference-id: <request/event/decision id>
+used-by-contract-revision-id: <exact revision id>
+```
+
+`CONTRACT_REVISION_CREATED` MÅSTE återreferera samma input-id och hash. Registrering av human input skapar inte approval eller authority; om inputen uttrycker ett beslut krävs fortfarande decision record och giltig authority enligt owner contract. Fri conversation history, en mutable sammanfattning eller engine-parafras FÅR aldrig vara enda provenance för revisionen.
 
 Tidigare execution approval MÅSTE invalidated om något av följande ändras:
 
@@ -253,7 +312,42 @@ Corrective retry inom samma run är endast tillåten från `VERIFICATION_FAILED 
 
 Om correction ändrar relevant kontraktsinnehåll MÅSTE transition i stället gå `VERIFICATION_FAILED → UNDERSTANDING`, tidigare approval invalidated och ny revision godkännas. Retry FÅR inte ändra frysta acceptance criteria för att göra ett failure till pass.
 
-## 12. Checkpoint och resume
+## 12. Blocked, pre-execution unblock och checkpoint resume
+
+Varje `RUN_BLOCKED` MÅSTE bevara ett immutable blocker record med:
+
+```yaml
+blocker-id: blocker-<unique>
+blocker-reason: <stable reason code>
+blocked-from-state: <canonical state>
+blocked-at-event-cursor: <cursor>
+execution-started: <boolean>
+verified-checkpoint-id: <checkpoint id or null>
+missing-or-failed-guard: <guard id>
+resolution-condition: <measurable condition>
+```
+
+Valet mellan följande två vägar är deterministiskt: `PRE_EXECUTION_UNBLOCK` används endast när `execution-started: false` och inget verified checkpoint finns. Om execution har börjat eller ett verified checkpoint finns MÅSTE `CHECKPOINT_RESUME` användas.
+
+### 12.1 `PRE_EXECUTION_UNBLOCK`
+
+Pre-execution unblock är inte resume. Det MÅSTE:
+
+1. referera blocker-id och bevara `blocker-reason` samt `blocked-from-state`;
+2. verifiera med immutable evidence att exakt resolution condition är uppfylld;
+3. revalidera authority, approval och policy när blockeringen eller tiden kan ha påverkat dem;
+4. emit `RUN_UNBLOCKED` med resolution evidence och vald target state;
+5. återgå endast enligt denna safe-state-matris:
+
+| `blocked-from-state` | Tillåten target | Fortsatt guard |
+|---|---|---|
+| `INTENT_REGISTERED` eller `UNDERSTANDING` | `UNDERSTANDING` | Fullfölj/revidera contract; blocking questions måste lösas |
+| `AWAITING_OWNER_APPROVAL` | `AWAITING_OWNER_APPROVAL` | Exakt revision väntar fortfarande på explicit decision |
+| `APPROVED` eller `PLANNED` | `APPROVED` | Planering, adapter-/verifierarval och execution guards körs om |
+
+Inget checkpoint får krävas eller fabriceras när inget checkpoint ännu kan finnas. `RESUME_REQUESTED`, `CHECKPOINT_VERIFIED` och `RUN_RESUMED` används inte på denna path. Ingen target i matrisen ger direkt execution; `PLANNED` och därefter ny `EXECUTION_STARTED` måste nås via ordinarie transitions. Ett `OWNER_REJECTED_REVISION`-block är undantaget från unblock-matrisen och får endast avslutas med `CANCELLED` eller `SUPERSEDED` enligt avsnitt 9.
+
+### 12.2 Checkpoint schema
 
 Ett checkpoint MÅSTE binda minst:
 
@@ -281,16 +375,20 @@ created-by: <identity>
 checkpoint-hash: <hash>
 ```
 
-Resume MÅSTE:
+### 12.3 `CHECKPOINT_RESUME`
+
+När execution har börjat eller ett verified checkpoint finns MÅSTE checkpoint resume:
 
 1. referera ett `CHECKPOINT_VERIFIED` checkpoint;
 2. verifiera event chain och artifact hashes mot cursor;
 3. kontrollera adapter/model availability och compatibility;
 4. revalidera authority, approvals, revocations, policy och contract version;
 5. avvisa fri conversation history som enda state source;
-6. emit `RESUME_REQUESTED` och antingen `CHECKPOINT_REJECTED` + förbli `BLOCKED`, eller full eventsekvens för resume.
+6. emit `RESUME_REQUESTED` och en ny `CHECKPOINT_VERIFIED` för den lyckade re-verifieringen, eller `CHECKPOINT_REJECTED` och förbli `BLOCKED`;
+7. vid success emit `AUTHORITY_REVALIDATED`, `RUN_UNBLOCKED`, `RUN_RESUMED(to-state: PLANNED)` och `RUN_PLANNED`;
+8. gå via `PLANNED`, skapa/verifiera ett nytt pre-execution checkpoint, göra en ny authority revalidation och emit en ny `EXECUTION_STARTED` innan `RUNNING`.
 
-Resume från `BLOCKED` går inte direkt till `RUNNING`; execution resume går via `PLANNED` och ny `EXECUTION_STARTED`.
+Artifact/event-chain mismatch, otillgänglig compatible adapter/model, revoked/expired authority eller contract mismatch ger `CHECKPOINT_REJECTED` eller deny-evidence och run förblir `BLOCKED` eller går till safe cancellation. Resume från `BLOCKED` går aldrig direkt till `RUNNING`, `VERIFYING` eller `AWAITING_MEMORY_APPROVAL`.
 
 ## 13. Independent verification
 

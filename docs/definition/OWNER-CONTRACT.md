@@ -1,11 +1,11 @@
 Title: Owner Contract
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar systemägarrollen, exklusiva ägarbeslut och regler för delegation, återkallande, stopp och cancellation.
 Depends on: None
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Owner Contract
@@ -21,6 +21,19 @@ Dokumentets `DRAFT` och `PROPOSED — NOT ACTIVE` innebär att innehållet inte 
 `SYSTEM_OWNER` är den människa som ytterst äger systemets semantik, authority, policy, riskacceptans och aktivering. För detta definition packet är `owner-id` bundet till Kim Salvesen.
 
 Ägaren MÅSTE kunna identifieras på ett verifierbart sätt i varje beslut som skapar, begränsar, delegerar, upphäver eller använder authority. En exekveringsmotor FÅR INTE anta rollen `SYSTEM_OWNER`.
+
+### 2.1 Bootstrap av verifierbar owner identity
+
+Innan `DEFINITION_PACK_APPROVED` över huvud taget kan vara ett giltigt beslut MÅSTE `OOD-001` i [ACCEPTANCE-AND-EVALUATION.md](ACCEPTANCE-AND-EVALUATION.md) vara explicit löst av owner. Lösningen MÅSTE ange en pre-runtime bootstrap mechanism som kan skapa ett immutable decision proof som binder:
+
+- verifierad owner identity;
+- packetets exakta commit och content hash;
+- exakt decision type och decision value;
+- decision timestamp;
+- exakt scope;
+- full provenance för identity verification och decision capture.
+
+Detta packet väljer inte autentiserings-, identity assurance- eller signeringsteknik. Det valet förblir `OPEN_OWNER_DECISION: OOD-001`. Commit, kontoetikett, fri text eller en UI-session utan den beslutade bootstrap-mekanismen räcker inte. Före lösningen FÅR inget record hävda ett giltigt `DEFINITION_PACK_APPROVED`; därmed kan inte heller `RUNTIME_IMPLEMENTATION_ALLOWED` vara giltigt.
 
 ## 3. Beslut som endast ägaren får fatta
 
@@ -48,7 +61,7 @@ Ett beslut är explicit endast om samtliga följande fält finns och kan registr
 ```yaml
 decision-id: dec-<unique>
 decision-type: <canonical decision type>
-decision-value: APPROVE | REJECT | REVOKE | STOP | CANCEL | SUPERSEDE
+decision-value: APPROVE | REQUEST_CHANGE | REJECT | REVOKE | STOP | CANCEL | SUPERSEDE
 decided-by: <verified owner-id or delegate-id>
 authority-source-id: <owner identity or delegation-id>
 scope-type: single_action | run | project | work_area | global
@@ -64,7 +77,20 @@ reason: <owner-supplied or owner-confirmed rationale>
 
 Beslutet MÅSTE vara en bekräftande handling riktad mot ett exakt objekt och en exakt version. En UI-knapp KAN registrera handlingen men skapar inte authority; authority härleds från verifierad beslutsfattare och en giltig authority-kedja enligt [AUTHORITY-MODEL.md](AUTHORITY-MODEL.md).
 
-För `APPROVE`, `REVOKE`, `STOP`, `CANCEL` och `SUPERSEDE` FÅR systemet inte tolka fri text tvetydigt. Om beslutets objekt, scope eller konsekvens är oklart SKA utfallet vara inget beslut och `default-deny`.
+För `APPROVE`, `REQUEST_CHANGE`, `REJECT`, `REVOKE`, `STOP`, `CANCEL` och `SUPERSEDE` FÅR systemet inte tolka fri text tvetydigt. Om beslutets objekt, scope eller konsekvens är oklart SKA utfallet vara inget beslut och `default-deny`.
+
+### 4.1 Deterministisk decision semantics i approval-UI
+
+Följande etiketter MÅSTE bindas till exakt decision value och får inte omtolkas:
+
+| UI-val | Decision value | Kanonisk följd |
+|---|---|---|
+| `Godkänn` | `APPROVE` | Godkänner endast exakt visad immutable revision; kan skapa avgränsad execution authority efter alla guards |
+| `Ändra` | `REQUEST_CHANGE` | Skapar ingen authority; registrerar ett change request mot exakt revision, kräver en ny immutable revision, invalidates tidigare relevant approval och återför run till `UNDERSTANDING` |
+| `Avvisa` | `REJECT` | Avvisar exakt proposal/revision, skapar ingen authority och följer den deterministiska reject-path som definieras i [RUN-LIFECYCLE.md](RUN-LIFECYCLE.md); betyder aldrig `REQUEST_CHANGE` |
+| `Avbryt` | `CANCEL` | Begär safe cancellation av aktuell run; skapar ingen execution authority |
+
+`REQUEST_CHANGE` är inte ett approval och inte ett reject. Change instructions eller annan human input som används av nästa revision MÅSTE registreras med immutable provenance; fri conversation history får inte vara enda källa.
 
 ## 5. Vad som inte är ett beslut
 
@@ -163,6 +189,6 @@ Konsekvensinformationen MÅSTE bindas med hash eller immutable version till besl
 
 ## 12. Ägarens granskningsstatusar
 
-`DEFINITION_PACK_READY_FOR_OWNER_REVIEW` betyder endast att paketet är sammanställt för granskning. Statusen aktiverar ingenting.
+`DEFINITION_PACK_V0_2_READY_FOR_OWNER_REVIEW` betyder endast att packet draft 0.2.0 är sammanställt för granskning. Statusen aktiverar ingenting.
 
-`DEFINITION_PACK_APPROVED` och `RUNTIME_IMPLEMENTATION_ALLOWED` FÅR endast sättas av `SYSTEM_OWNER` genom separata explicita beslut. De FÅR INTE härledas från commit, merge, tystnad, testresultat eller denna text.
+`DEFINITION_PACK_APPROVED` och `RUNTIME_IMPLEMENTATION_ALLOWED` FÅR endast sättas av `SYSTEM_OWNER` genom separata explicita beslut. `DEFINITION_PACK_APPROVED` kräver dessutom att `OOD-001` är löst och att det resulterande decision proof binder verified owner identity, exakt packet commit/hash, exakt beslut, timestamp, scope och provenance enligt avsnitt 2.1. De FÅR INTE härledas från commit, merge, tystnad, testresultat eller denna text.

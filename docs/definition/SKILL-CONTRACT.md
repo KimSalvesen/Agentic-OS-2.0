@@ -1,11 +1,11 @@
 Title: Skill Contract
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
-Canonical responsibility: Definierar det motoroberoende skill-kontraktet, Skill Registry-regler och den fullständiga aktiva skillen project.bootstrap.v1.
+Canonical responsibility: Definierar det motoroberoende skill-kontraktet, Skill Registry-regler och den fullständiga proposed skillen project.bootstrap.v1, avsedd som första active skill efter owner activation.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md; WORK-AREAS.md; MEMORY-MODEL.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Skill Contract
@@ -67,7 +67,7 @@ contract-hash: <content hash>
 
 En publicerad version är immutable. Ändring kräver nytt versionerat record och ny `contract-hash`. En adapter FÅR inte hävda compatibility utan att varje requirement har verifierats.
 
-`project.bootstrap.v1` är ett stabilt skill-id; dess initiala semantic version är `1.0.0`.
+`project.bootstrap.v1` är ett stabilt skill-id; dess initiala semantic version är `1.0.0`. Skillen har aldrig varit `ACTIVE` eller publicerad. Revision av dess ännu opublicerade `PROPOSED` definition i packet 0.2.0 skapar därför inte en successor till en publicerad kontraktsversion och behåller `1.0.0`; den första aktiveringen måste binda exakt packet- och contract hash.
 
 ## 4. Risk classes
 
@@ -155,7 +155,7 @@ Skillkedjan MÅSTE producera följande femton namngivna outputs:
 1. `understanding-contract` — immutable, revisionshanterat kontrakt som godkänns före execution;
 2. `verified-facts` — typed facts med evidence och validation;
 3. `assumptions` — synliga assumptions med konsekvens och validation plan;
-4. `decisive-questions` — frågor vars svar kan ändra scope, authority, risk eller acceptance;
+4. `decisive-questions` — frågor vars svar kan ändra scope, authority, risk eller acceptance; varje fråga har `blocking: true | false`;
 5. `reversible-defaults` — explicit märkta, reversibla defaults med rollback/ändringspunkt;
 6. `scope` — inkluderat arbete, gränser och deliverables;
 7. `out-of-scope` — explicit exkluderat arbete;
@@ -185,21 +185,29 @@ Före execution MÅSTE skillens understanding phase skapa en contract revision s
 - föreslagen executor/adapter setting, uttryckligen icke-semantisk;
 - revisionsorsak, parent revision och contract hash.
 
-Endast exakt godkänd revision FÅR exekveras. Owner-valet `Ändra` MÅSTE skapa en ny revision, bevara den föregående, länka revisionerna, registrera reason, invalidatera tidigare execution approval när relevant innehåll ändras och kräva nytt explicit approval. En godkänd revision FÅR aldrig muteras.
+Varje decisive question MÅSTE ha question-id, source/context, affected decisions och `blocking: true | false`. En fråga med `blocking: true` FÅR inte passera till `GATE_UNDERSTANDING_APPROVAL` förrän den antingen har besvarats explicit med immutable human-input provenance eller har ersatts av ett uttryckligen tillåtet reversible default som owner kan se i exakt contract revision. Om inget av detta finns stannar run i `UNDERSTANDING` eller går till `BLOCKED` med `MISSING_DECISIVE_INPUT`.
+
+Ett reversible default MÅSTE vara synligt i revisionen med default-id, affected question-id, rationale, rollback/ändringspunkt och varför det är reversibelt. Ett default FÅR ALDRIG skapa eller delegera authority, räknas som approval, acceptera `HIGH`/`CRITICAL` risk, godkänna irreversible action eller external side effect, skapa persistent governing memory, aktivera policy/standard, sänka risk class eller verification independence, utvidga scope/capabilities eller ersätta ett beslut som kontraktet kräver explicit owner action för. Ett sådant försök är ogiltigt och den blockerande frågan förblir obesvarad.
+
+Svar, change instructions och annan supplemental human input efter original intent MÅSTE registreras som immutable human input enligt [RUN-LIFECYCLE.md](RUN-LIFECYCLE.md) innan en revision får använda den. Revisionen MÅSTE lista exakt vilka input-id:n den använder; fri conversation history får aldrig vara enda provenance.
+
+Endast exakt godkänd revision FÅR exekveras. Owner-valet `Ändra` betyder `REQUEST_CHANGE`, MÅSTE skapa en ny revision, bevara den föregående, länka revisionerna, registrera reason, invalidatera tidigare relevant execution approval och kräva nytt explicit approval. `Avvisa` betyder `REJECT` och följer en separat reject-path; det får inte skapa en revision tyst. `Avbryt` betyder `CANCEL` och följer safe cancellation. En godkänd revision FÅR aldrig muteras.
 
 ### 6.7 Preconditions
 
 Före `RUNNING` MÅSTE:
 
 - intent vara registrerat och immutable;
-- required inputs vara närvarande eller blockerande luckor synliga;
+- required inputs vara närvarande eller ersatta enligt en uttryckligen tillåten reversible default; unresolved blocking luckor ger `UNDERSTANDING`/`BLOCKED`, inte execution;
 - understanding contract revision vara immutable;
 - `GATE_UNDERSTANDING_APPROVAL` vara `APPROVED` för exakt revision;
 - authority snapshot vara giltigt;
 - executor adapter ha verifierade required capabilities;
 - verifierare och independence level vara valda;
 - acceptance criteria vara frysta;
-- project workspace, modules och externa services förbli orörda.
+- project workspace och modules förbli orörda och ingen external service mutation/side effect ha skett; en bounded `UNDERSTANDING` engine invocation enligt nästa stycke är endast read/interpret/generate.
+
+En rollbunden `UNDERSTANDING` adapter-invocation FÅR ske efter immutable `INTENT_REGISTERED` och `UNDERSTANDING_STARTED`, i state `UNDERSTANDING`, före dessa execution-preconditions. Den kräver inget understanding approval, saknar execution authority, är read/interpret/generate-only och får endast producera ett contract proposal enligt [ADAPTER-CONTRACT.md](ADAPTER-CONTRACT.md).
 
 ### 6.8 Postconditions
 
@@ -222,7 +230,7 @@ Följande invariants gäller genom hela run:
 - original intent och tidigare contract revisions bevaras;
 - inga gates hoppas över;
 - claims presenteras aldrig som verified facts;
-- reversible defaults är synliga och får ersättas av owner decision;
+- reversible defaults är synliga, följer förbudsreglerna i avsnitt 6.6 och får ersättas av owner decision;
 - verifieraren godkänner inte implementerarens self-report utan artifacts/evidence;
 - output mutation efter hashning skapar ny artifact version;
 - project structure är endast proposal i Vertical Slice 001;
@@ -240,6 +248,8 @@ Required capability ids är:
 - `cap.event.emit`;
 - `cap.checkpoint.emit`;
 - `cap.result.normalize`.
+
+För `UNDERSTANDING` används endast den read/interpret/generate-del av dessa capabilities som krävs för ett contract proposal. `cap.event.emit` avser enbart canonical provenance/events via core; den ger inte store-write, execution eller external-effect capability. Ett separat `ADAPTER_SELECTED` med `selection-role: EXECUTION` och full execution guard validation krävs även om samma adapter tidigare valts för `UNDERSTANDING`.
 
 Följande capabilities är uttryckligen inte required och FÅR INTE användas i denna slice: source write, workspace creation, external send, deployment, database mutation, module import eller machine control.
 
@@ -271,7 +281,7 @@ Failure FÅR INTE döljas genom en partiell `COMPLETE`.
 
 ### 6.14 Checkpoint policy
 
-Checkpoint krävs före execution, efter varje material artifact set, före verification och före resume. Varje checkpoint MÅSTE minst binda:
+Checkpoint krävs omedelbart före varje `EXECUTION_STARTED`, efter varje material artifact set, före verification och före checkpoint-resume. En pre-execution blockering som inträffar innan något checkpoint kan finnas kräver inte ett fabricerat checkpoint för att bli löst; den följer `PRE_EXECUTION_UNBLOCK` i [RUN-LIFECYCLE.md](RUN-LIFECYCLE.md). Varje checkpoint MÅSTE minst binda:
 
 - `run-id`, `intent-id`, `skill-id`, `skill-version`;
 - `contract-revision-id` och contract hash;
@@ -284,7 +294,7 @@ Checkpoint krävs före execution, efter varje material artifact set, före veri
 - verification-status;
 - checkpoint timestamp, producer och hash.
 
-Resume FÅR endast ske från ett verifierat checkpoint, aldrig enbart från fri konversationshistorik.
+`CHECKPOINT_RESUME` FÅR endast ske från ett verifierat checkpoint, aldrig enbart från fri konversationshistorik. `PRE_EXECUTION_UNBLOCK` är inte resume och får endast återgå till en explicit säker pre-execution state utan att hoppa till `RUNNING`.
 
 ### 6.15 Memory read/write policy
 

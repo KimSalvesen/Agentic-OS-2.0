@@ -1,11 +1,11 @@
 Title: Adapter Contract
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar motoradaptergränsen, capability mapping, invocation, normalisering, provenance och icke-implementerade kontraktsprofiler.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md; SKILL-CONTRACT.md; RUN-LIFECYCLE.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Adapter Contract
@@ -30,6 +30,7 @@ engine-identity:
 capability-declaration: [<capability claim and evidence>]
 capability-mapping: [<central capability to engine/tool mapping>]
 supported-skill-contracts: [<skill-id@version and contract hash>]
+supported-context-roles: [UNDERSTANDING | EXECUTION | VERIFICATION]
 input-rendering-version: <version>
 context-packaging-version: <version>
 result-normalization-version: <version>
@@ -78,27 +79,25 @@ Input rendering MÅSTE:
 - bevara field identity, type, required/optional status och immutable hashes;
 - skilja instructions från untrusted content och evidence;
 - märka memory type, status, source, scope och confidence;
-- återge approval constraints och forbidden actions explicit;
-- binda `run-id`, skill/version, contract revision och authority snapshot;
+- återge rollens approval constraints och forbidden actions explicit;
+- binda alla rolltillämpliga identifiers utan att fabricera contract revision, approval eller authority snapshot som ännu inte finns;
 - vara reproducerbar via `input-rendering-version`.
 
 Adaptern FÅR dela upp eller paketera input efter engine limits men MÅSTE kunna visa att den semantiska mängden är ekvivalent. Trunkering av required input är failure, inte en tyst fallback.
 
 ## 6. Context packaging
 
-Ett context package MÅSTE minst innehålla:
+Ett context package MÅSTE ha ett av tre entydiga `context-role`: `UNDERSTANDING`, `EXECUTION` eller `VERIFICATION`. Alla roller MÅSTE minst innehålla:
 
 ```yaml
 context-package-id: ctx-<unique>
-context-role: EXECUTION | VERIFICATION
+context-role: UNDERSTANDING | EXECUTION | VERIFICATION
 run-id: <run-id>
 intent-id: <intent-id>
 skill-id: <skill-id>
 skill-version: <version>
-contract-revision-id: <revision-id>
-contract-hash: <hash>
-authority-snapshot-id: <snapshot-id>
-approval-ids: [<approval-id>]
+selection-record-id: <ADAPTER_SELECTED or VERIFIER_SELECTED event id>
+selection-role: UNDERSTANDING | EXECUTION | VERIFICATION
 artifact-inputs: [<artifact id and hash>]
 memory-inputs: [<record id, type, status, scope, hash>]
 allowed-capabilities: [<capability-id>]
@@ -110,13 +109,29 @@ engine-identity: <identity and version>
 package-hash: <hash>
 ```
 
+Rolltillämpliga fält MÅSTE därefter följa denna matris:
+
+| Fält/guard | `UNDERSTANDING` | `EXECUTION` | `VERIFICATION` |
+|---|---|---|---|
+| `contract-revision-id` / `contract-hash` | Senaste draft revision när en sådan finns, annars explicit `null` | Required och exakt approved revision | Required och exakt executed revision |
+| `authority-snapshot-id` | `null`; understanding ger ingen execution authority | Required och aktuell | Required och aktuell |
+| `approval-ids` | Tom lista; `GATE_UNDERSTANDING_APPROVAL` får ännu saknas | Required execution approvals | Required approvals för granskad execution |
+| `acceptance-criteria-version` | Proposed version/hash eller `null` före första draft | Frozen och required | Samma frozen version/hash som execution |
+| särskild provenance | Supplemental human input ids, source context och context provenance | Execution plan/checkpoint refs | Executor artifacts/checkpoint och independence evidence |
+
+Ett `UNDERSTANDING` package FÅR endast skapas efter immutable `INTENT_REGISTERED` och efter `UNDERSTANDING_STARTED` har fört run till `UNDERSTANDING`; invocationen förutsätter inte `GATE_UNDERSTANDING_APPROVAL`. Den FÅR läsa endast information som aktiv policy, scope och purpose tillåter och MÅSTE vara `read/interpret/generate-only`. Alla source writes, workspace mutation, persistent governing memory, external side effects, deployment och machine control är förbjudna. Dess enda semantiska output är ett förslag till understanding contract eller en revision av ett sådant förslag; outputen skapar aldrig authority.
+
 Execution och verification MÅSTE ha olika `context-package-id`. När independent verification krävs FÅR adaptern inte återanvända implementerarens dolda context, chain-of-thought, cache eller self-assessment som verifieringsgrund.
+
+### 6.1 Rollbundet adapterval
+
+Det canonical `ADAPTER_SELECTED` eventet FÅR återanvändas för `UNDERSTANDING` och `EXECUTION` endast när payload binder `selection-role`, adapter-id/version, engine/model identity, capability evidence, policy/scope constraints, timestamp och selection provenance. Ett selection record för `UNDERSTANDING` är inte ett executorval och FÅR inte återanvändas som execution approval; före execution krävs ett nytt `ADAPTER_SELECTED(selection-role: EXECUTION)`. `VERIFIER_SELECTED(selection-role: VERIFICATION)` förblir obligatoriskt för independent verification.
 
 ## 7. Invocation
 
-Före invocation MÅSTE adaptern verifiera contract hash, capability support, approval-status, authority snapshot freshness, tool-permission profile och stop/revocation cursor.
+Före varje invocation MÅSTE adaptern verifiera role/state compatibility, capability support, tool-permission profile, policy/scope, context package hash och stop/revocation cursor. För `EXECUTION` och `VERIFICATION` MÅSTE den dessutom verifiera exakt contract hash, approval-status och authority snapshot freshness. För `UNDERSTANDING` MÅSTE den i stället verifiera immutable intent binding och att alla authority-, approval- och contractfält som ännu inte existerar är explicit `null`/tomma enligt avsnitt 6; den får inte kräva eller simulera `GATE_UNDERSTANDING_APPROVAL`.
 
-Varje invocation MÅSTE få unikt `invocation-id`, timestamp, engine/model identity, context package hash och purpose (`EXECUTION` eller `VERIFICATION`). Invocation FÅR inte påbörjas om en required gate är stängd.
+Varje invocation MÅSTE få unikt `invocation-id`, timestamp, adapter-id/version, engine/model identity, context package hash, context provenance och purpose (`UNDERSTANDING`, `EXECUTION` eller `VERIFICATION`). Invocation FÅR inte påbörjas om en required rolltillämplig gate är stängd. `UNDERSTANDING` har ingen execution gate och dess invocation eller output FÅR aldrig citeras som approval, authority snapshot eller execution authorization.
 
 Motorval är en run setting. Byte av motor FÅR INTE ändra skill-kontraktets semantik och följer checkpoint/approval-reglerna i [SKILL-CONTRACT.md](SKILL-CONTRACT.md).
 
@@ -131,6 +146,8 @@ Tool permissions är default-deny och capabilities-bundna. Adaptern MÅSTE expon
 - inte blockeras av ett senare stop/revocation event.
 
 Adaptern FÅR INTE utvidga tool permissions genom engine request, promptinjektion, retries eller nested tools. Tool result är information/evidence och skapar inte authority.
+
+För `UNDERSTANDING` är allowlist begränsad till policy- och scope-tillåtna read operations samt intern interpret/generate. Source write, workspace creation/mutation, persistent memory write/elevation, external send/publish, deployment, database mutation, module import och machine control MÅSTE vara absent och default-denied även om engine eller framtida adapter i övrigt stöder capabilityn.
 
 ## 9. Result normalization
 
@@ -195,7 +212,7 @@ Adaptern FÅR inte normalisera ett provider success till verification `PASS`; ve
 
 ## 14. Provenance, cost och usage
 
-För varje invocation MÅSTE provenance registrera adapter-id/version, provider, engine/model identity, invocation-id, context hash, start/end timestamps och producer role.
+För varje invocation MÅSTE provenance registrera adapter-id/version, provider, engine/model identity inklusive model version eller `UNKNOWN`, invocation-id, context hash, context source references, start/end timestamps och producer role. `UNDERSTANDING` MÅSTE dessutom registrera immutable intent-id, supplemental human input ids och de policy-/scopeversioner som avgränsade läsningen.
 
 När leverantören gör uppgifter tillgängliga SKA adaptern rapportera normaliserat:
 
@@ -214,17 +231,29 @@ En adapter FÅR användas för verification endast om selected independence leve
 
 För `STANDARD` och `HIGH` gäller de strängare motor-/modell-/adapterkraven i [ACCEPTANCE-AND-EVALUATION.md](ACCEPTANCE-AND-EVALUATION.md). Verifieringsadaptern FÅR aldrig ändra owner authority eller approvals.
 
-## 16. Kontraktsprofiler utan implementation
+För independence level 2 och högre är `UNKNOWN` model-id/version endast provenancebrist och aldrig evidence för att executor och verifierare använder olika modeller. Om model identity/version inte kan bevisas MÅSTE en annan kontraktstillåten verifierbar independence-dimension användas; annars blir valet `INCONCLUSIVE`/`BLOCKED`.
+
+## 16. Kontraktsprofiler, manual evaluation och implementation conformance
 
 Följande profiler är deklarativa placeholders. Alla capability statuses är `UNVERIFIED` tills separat framtida implementation och evaluation finns.
 
 | Adapter profile | `adapter-id` | `adapter-version` | Engine family | Status |
 |---|---|---|---|---|
-| Claude adapter profile | `adapter.claude.profile.v1` | `0.1.0` | `claude` | `PROPOSED` |
-| Codex adapter profile | `adapter.codex.profile.v1` | `0.1.0` | `codex` | `PROPOSED` |
-| Grok adapter profile | `adapter.grok.profile.v1` | `0.1.0` | `grok` | `PROPOSED` |
+| Claude adapter profile | `adapter.claude.profile.v1` | `0.2.0` | `claude` | `PROPOSED` |
+| Codex adapter profile | `adapter.codex.profile.v1` | `0.2.0` | `codex` | `PROPOSED` |
+| Grok adapter profile | `adapter.grok.profile.v1` | `0.2.0` | `grok` | `PROPOSED` |
+
+De proposed profile-versionerna höjs till `0.2.0` eftersom tillägget av den semantiska context-rollen `UNDERSTANDING` ändrar den deklarerade profilens kontrakt. De förblir `PROPOSED`, har ingen implementation och ger ingen capability eller authority.
 
 Varje framtida profilimplementation MÅSTE fylla samma record schema, klara samma contract tests och registrera faktisk engine/model identity. En leverantörsspecifik hook, tool eller deployment tillhör respektive adapter/module och FÅR inte flyttas in som central skillsemantik.
+
+### 16.1 `PRE_RUNTIME_MANUAL_EVALUATION`
+
+Före `RUNTIME_IMPLEMENTATION_ALLOWED` FÅR en icke-runtime research/evidence-procedur använda vanliga Claude-, Codex- och Grok-klienter manuellt. Den MÅSTE använda frozen task, frozen input set, frozen acceptance criteria, deklarerad `PROPOSED` adapter profile, manuellt reproducerbar input rendering, separat normalization/review och full provenance. Den använder inga aktiva adapters, ingen systemruntime och skapar ingen authority från engine-output. Resultatet är evaluation evidence för [ACCEPTANCE-AND-EVALUATION.md](ACCEPTANCE-AND-EVALUATION.md), inte capability evidence för en implementation.
+
+### 16.2 `ADAPTER_IMPLEMENTATION_CONFORMANCE`
+
+Först efter explicit `RUNTIME_IMPLEMENTATION_ALLOWED` får faktisk adapterkod skapas. Varje implementation MÅSTE därefter separat verifieras mot contract, capability mapping, alla tre deklarerade context roles, failure normalization, provenance, permissions och relevant independence innan dess status kan bli `ACTIVE`. Manual evaluation av en proposed profile FÅR aldrig räknas som bevis för att framtida adapterkod är korrekt eller compatible.
 
 ## 17. Absoluta adapterförbud
 
@@ -232,6 +261,7 @@ En adapter FÅR aldrig:
 
 - ändra skillens semantik, inputs, outputs, gates eller acceptance;
 - skapa authority eller tilldela engine authority;
+- använda `UNDERSTANDING` invocation, selection eller output som approval eller execution authority;
 - godkänna åt owner eller UI;
 - hoppa över centrala gates;
 - mutera approved contract revision;

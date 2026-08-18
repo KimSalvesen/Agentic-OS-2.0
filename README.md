@@ -18,4 +18,4 @@ Paketet är ett utkast för ägargranskning. Det innehåller ingen runtime, impl
 10. [Vertical Slice 001](docs/definition/VERTICAL-SLICE-001.md)
 11. [Acceptance and Evaluation](docs/definition/ACCEPTANCE-AND-EVALUATION.md)
 
-Aktuell paketstatus efter färdigställande: `DEFINITION_PACK_READY_FOR_OWNER_REVIEW`.
+Aktuell paketstatus efter revision 2: `DEFINITION_PACK_V0_2_READY_FOR_OWNER_REVIEW`.

@@ -1,11 +1,11 @@
 Title: Work Areas
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar den första generella work-area-taxonomin, dess gränser, riskindikatorer och ändringsprocess.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Work Areas

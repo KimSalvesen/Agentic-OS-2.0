@@ -1,11 +1,11 @@
 Title: Vertical Slice 001
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar den första kompletta Launcher-till-receipt-kedjan för project.bootstrap.v1 och dess exakta v0.1-gränser.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md; MEMORY-MODEL.md; SKILL-CONTRACT.md; ADAPTER-CONTRACT.md; RUN-LIFECYCLE.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Vertical Slice 001
@@ -100,7 +100,7 @@ Ingen separat Launcher-backend eller Command Center-policy tillåts.
 | `SYSTEM_OWNER` | Ger explicit approval/change/reject/cancel och eventuell memory decision | Enligt owner- och authority-kontrakten |
 | `Launcher` | Registrerar input och visar records | Ingen egen authority |
 | `core` | Validerar kontrakt, guards, events och store-semantik | Tillämpande, inte självskapad authority |
-| `executor adapter` | Renderar/invokerar vald engine och normaliserar output | Ingen authority |
+| `understanding/executor adapter` | Renderar/invokerar vald engine i explicit roll och normaliserar output | Ingen authority; understanding skapar endast proposal |
 | `executor engine` | Producerar förslag och artifacts | Ingen authority |
 | `independent verifier` | Prövar artifacts/evidence mot frysta kriterier | Ingen owner authority |
 
@@ -120,28 +120,36 @@ Core skapar `intent-id`, emitterar `INTENT_REGISTERED` och går till `INTENT_REG
 
 ### Steg 3 — skapa understanding contract
 
-Core går till `UNDERSTANDING` via `UNDERSTANDING_STARTED`. En compatible adapter kan användas för att föreslå tolkning, men output är inte authority.
+Core går till `UNDERSTANDING` via `UNDERSTANDING_STARTED`. Core FÅR välja en compatible adapter med `ADAPTER_SELECTED(selection-role: UNDERSTANDING)`. Context package binder immutable intent, role, adapter/version, engine/model identity, allowed policy/scope reads, context provenance och förbjudna actions; contract revision/hash, approval ids, authority snapshot och frozen acceptance får vara `null`/tomma när de ännu inte existerar.
 
-Contract revision `r1` MÅSTE binda original intent, interpreted intent, inputs, facts/claims/assumptions, decisive questions, reversible defaults, scope/out-of-scope, work-area binding, risk, authority map, gates, acceptance criteria, verification approach och contract hash.
+Denna invocation kräver inte `GATE_UNDERSTANDING_APPROVAL`, saknar execution authority och är strikt read/interpret/generate-only. Den får varken skriva source, mutera workspace eller stores, skapa external side effect, deploya eller styra maskin. Output är endast ett förslag till understanding contract. En pre-approval selection eller invocation FÅR aldrig återanvändas som execution approval.
 
-Core emitterar `CONTRACT_REVISION_CREATED` och `APPROVAL_REQUESTED`, går till `AWAITING_OWNER_APPROVAL` och Launcher visar hela revisionen samt valen `Godkänn`, `Ändra`, `Avvisa` och `Avbryt`.
+Contract revision `r1` MÅSTE binda original intent, interpreted intent, inputs, facts/claims/assumptions, decisive questions med `blocking: true | false`, tillåtna reversible defaults, supplemental human input refs, scope/out-of-scope, work-area binding, risk, authority map, gates, acceptance criteria, verification approach och contract hash.
+
+Varje blocking decisive question MÅSTE först vara explicit besvarad genom `HUMAN_INPUT_RECORDED` eller ersatt av ett tillåtet reversible default som visas i exakt revision. Ett default får inte skapa/delegera authority, räknas som approval, acceptera high/critical risk eller irreversible/external action, skapa governing memory, aktivera standard/policy, sänka risk/independence eller utvidga scope/capabilities. Om detta inte är uppfyllt stannar run i `UNDERSTANDING` eller går till `BLOCKED`; `APPROVAL_REQUESTED` får inte emit.
+
+Först när ovanstående guard passerar emitterar core `CONTRACT_REVISION_CREATED` och `APPROVAL_REQUESTED`, går till `AWAITING_OWNER_APPROVAL` och Launcher visar hela revisionen samt valen `Godkänn`, `Ändra`, `Avvisa` och `Avbryt`.
 
 ### Steg 4 — owner understanding gate
 
 - `Godkänn`: verifierat explicit decision registreras mot exakt revision i `GATE_UNDERSTANDING_APPROVAL`; `APPROVAL_GRANTED` och `AUTHORITY_SNAPSHOT_CAPTURED` ger state `APPROVED`.
-- `Ändra`: `APPROVAL_REJECTED` registreras med change reason och run återgår till `UNDERSTANDING`; ny revision skapas enligt avsnitt 7.
-- `Avvisa`: ingen execution authority skapas; run kan stanna `BLOCKED`, superseded eller cancelled enligt explicit owner-val.
-- `Avbryt`: `RUN_CANCEL_REQUESTED` och `RUN_CANCELLED` avslutar säkert till `CANCELLED`.
+- `Ändra`: `REQUEST_CHANGE` registreras med `CHANGE_REQUESTED`, ingen authority skapas, tidigare relevant approval invalidated och run återgår till `UNDERSTANDING`; human change instruction får immutable provenance och ny revision skapas enligt avsnitt 7.
+- `Avvisa`: `REJECT` registreras mot exakt revision med `APPROVAL_REJECTED` och `RUN_BLOCKED(reason: OWNER_REJECTED_REVISION)`; ingen execution authority skapas och endast explicit cancellation eller superseding får avsluta denna run-path. Det betyder aldrig request change.
+- `Avbryt`: `CANCEL`, `RUN_CANCEL_REQUESTED` och `RUN_CANCELLED` avslutar säkert till `CANCELLED`.
 
 UI FÅR inte förvälja approval, omtolka tystnad eller godkänna sitt eget förslag.
 
 ### Steg 5 — välj executor och independent verifier
 
-Efter approval väljer core en executor adapter/version/engine identity vars capabilities är `SUPPORTED` för skillens contract hash. Selection följer owner settings och policy men ändrar inte skillsemantik.
+Efter approval väljer core separat en executor adapter/version/engine identity vars capabilities är `SUPPORTED` för skillens contract hash. Selection registreras som `ADAPTER_SELECTED(selection-role: EXECUTION)` även om samma adapter tidigare användes för understanding. Selection följer owner settings och policy men ändrar inte skillsemantik och är inte i sig authority.
 
 Core väljer samtidigt verifier adapter/version/engine/model, separat `verification-context-id` och minst `INDEPENDENCE_LEVEL_2`. Om kravet inte kan uppfyllas blir run `BLOCKED`; verification får inte degraderas tyst.
 
-`ADAPTER_SELECTED`, `VERIFIER_SELECTED` och `RUN_PLANNED` registreras. State blir `PLANNED`.
+Om missing decisive input, approval eller supported capability blockerar innan execution/checkpoint registrerar `RUN_BLOCKED` blocker reason, `blocked-from-state`, resolution condition och att execution/checkpoint saknas. När villkoret senare verifierats löst används `PRE_EXECUTION_UNBLOCK`: relevant authority/policy revalideras, `RUN_UNBLOCKED` registreras och run återgår endast till `UNDERSTANDING`, `AWAITING_OWNER_APPROVAL` eller `APPROVED` enligt safe-state-matrisen. Inget checkpoint eller resume-event krävs, och `RUNNING` kan inte nås utan ordinarie planning och ny `EXECUTION_STARTED`.
+
+`ADAPTER_SELECTED(selection-role: EXECUTION)`, `VERIFIER_SELECTED` och `RUN_PLANNED` registreras. State blir `PLANNED`.
+
+Före första execution skapar core ett pre-execution `CHECKPOINT_CREATED` som binder approved revision, authority snapshot, selections, event cursor och inga fabricerade artifacts, och verifierar det med `CHECKPOINT_VERIFIED`. Blockering som sker före denna punkt använder checkpoint-fri `PRE_EXECUTION_UNBLOCK`; blockering efter verified checkpoint använder `CHECKPOINT_RESUME`.
 
 ### Steg 6 — execution
 
@@ -185,22 +193,27 @@ Ingen proposal, receipt eller run-output blir automatiskt `PROJECT_FACT`, `STAND
 
 ## 7. Contract revision-regler
 
-När owner väljer `Ändra` MÅSTE systemet:
+När owner väljer `Ändra` (`REQUEST_CHANGE`) MÅSTE systemet:
 
-1. skapa nytt `contract-revision-id` och monotont revision number;
-2. bevara föregående revision immutable;
-3. emit `CONTRACT_REVISION_LINKED` med parent/superseding relation;
-4. registrera owner-supplied eller owner-confirmed `change-reason`;
-5. emit `APPROVAL_INVALIDATED` om relevant innehåll i en tidigare approved revision har ändrats;
-6. visa den nya fullständiga revisionen;
-7. kräva nytt explicit `GATE_UNDERSTANDING_APPROVAL`.
+1. registrera change instruction som `HUMAN_INPUT_RECORDED` med input-id, actor identity, run/intent, timestamp, source context, content/hash, causation och target revision-id;
+2. emit `CHANGE_REQUESTED` mot exakt revision med reference till change input;
+3. skapa nytt `contract-revision-id` och monotont revision number;
+4. bevara föregående revision immutable;
+5. emit `CONTRACT_REVISION_LINKED` med parent/superseding relation;
+6. registrera owner-supplied eller owner-confirmed `change-reason` och human-input refs;
+7. emit `APPROVAL_INVALIDATED` om ett tidigare relevant approval finns;
+8. visa den nya fullständiga revisionen;
+9. kräva nytt explicit `GATE_UNDERSTANDING_APPROVAL`.
 
 En approved revision FÅR aldrig redigeras in-place. Adapter- eller engine-byte utan semantisk outputändring skapar run-setting provenance; om bytet påverkar relevant förståelse, capabilities, risk eller verification MÅSTE ny contract revision skapas.
+
+`REJECT` skapar ingen ny revision. En senare önskan om revisionsarbete kräver en ny explicit länkad run som supersedes den avvisade runnen; systemet får inte härleda change intent från rejection.
 
 ## 8. Adapter- och verifierarval
 
 Selection record MÅSTE binda:
 
+- `selection-role: UNDERSTANDING | EXECUTION | VERIFICATION`;
 - adapter-id och immutable adapter-version;
 - provider, engine family, model-id och model-version/`UNKNOWN`;
 - skill contract hash och capability evidence;
@@ -209,7 +222,7 @@ Selection record MÅSTE binda:
 - selection reason och policy version;
 - timestamp.
 
-Verifieraren MÅSTE dessutom ha separat context och uppfylla `INDEPENDENCE_LEVEL_2`. Vid `STANDARD` krävs annan model-version eller annan adapter-id än executor, utöver separat verifieraridentitet/context. Vid framtida `HIGH` krävs `INDEPENDENCE_LEVEL_3`, annan engine family och adapter-id. Ingen sådan high-risk execution ingår i slicen.
+Verifieraren MÅSTE dessutom ha separat context och uppfylla `INDEPENDENCE_LEVEL_2`. Vid `STANDARD` krävs en verifierbar annan model-id/version eller en annan adapter-id än executor, utöver separat verifieraridentitet/context. `UNKNOWN` model/version bevisar aldrig modellskillnad; om identiteten inte kan bevisas måste adapter-id eller annan kontraktstillåten verifierbar independence-dimension bära Level 2. Två aliases med `UNKNOWN` får inte räknas som model independence. Vid framtida `HIGH` krävs `INDEPENDENCE_LEVEL_3`, annan engine family och adapter-id. Ingen sådan high-risk execution ingår i slicen.
 
 ## 9. Canonical outputs för slicen
 
@@ -220,8 +233,8 @@ Vertical Slice 001 producerar exakt skillens femton canonical outputs:
 | `understanding-contract` | Approved immutable revision och revision chain |
 | `verified-facts` | Fact, evidence, validation, scope |
 | `assumptions` | Assumption, impact, confidence, validation plan |
-| `decisive-questions` | Question, affected decisions, blocking status |
-| `reversible-defaults` | Default, rationale, rollback och decision point |
+| `decisive-questions` | Question-id, source, affected decisions och `blocking: true | false` |
+| `reversible-defaults` | Default-id, question ref, rationale, reversibility proof, rollback och decision point |
 | `scope` | Inclusions, deliverables och boundary refs |
 | `out-of-scope` | Explicit exclusions och reason |
 | `authority-map` | Decisions, scopes, actors och gate ids |
@@ -245,9 +258,11 @@ CONTRACT_REVISION_CREATED
 APPROVAL_REQUESTED
 APPROVAL_GRANTED
 AUTHORITY_SNAPSHOT_CAPTURED
-ADAPTER_SELECTED
-VERIFIER_SELECTED
+ADAPTER_SELECTED(selection-role: EXECUTION)
+VERIFIER_SELECTED(selection-role: VERIFICATION)
 RUN_PLANNED
+CHECKPOINT_CREATED
+CHECKPOINT_VERIFIED
 AUTHORITY_REVALIDATED
 EXECUTION_STARTED
 EXECUTION_FINISHED
@@ -259,7 +274,9 @@ RECEIPT_ISSUED
 RUN_COMPLETED
 ```
 
-Om progress, revision, retry, block, cancellation eller optional memory förekommer MÅSTE motsvarande canonical events läggas till utan att denna bastrace omtolkas.
+Om en understanding adapter används MÅSTE `ADAPTER_SELECTED(selection-role: UNDERSTANDING)` ligga efter `INTENT_REGISTERED` och före den revision den producerar. Om progress, revision, retry, block, cancellation eller optional memory förekommer MÅSTE motsvarande canonical events läggas till utan att denna bastrace omtolkas.
+
+Supplemental human input före eller under revision MÅSTE lägga till `HUMAN_INPUT_RECORDED`. `REQUEST_CHANGE` MÅSTE lägga till `CHANGE_REQUESTED`; `REJECT` använder i stället `APPROVAL_REJECTED` och får inte sammanblandas med change.
 
 ## 11. Approvals i slicen
 

@@ -1,11 +1,11 @@
 Title: Authority Model
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar authority hierarchy, authority- och decision-typer, scopes, konflikter, gates och authority snapshots.
 Depends on: OWNER-CONTRACT.md; SYSTEM-BOUNDARIES.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Authority Model
@@ -57,7 +57,7 @@ Ett record med status annan än `ACTIVE` ger ingen authority. Lagring av recorde
 | `decision-type` | Betydelse | Minsta authority |
 |---|---|---|
 | `OWNER_DECISION` | Ägarens bindande val i en definierad fråga | `OWNER_AUTHORITY` |
-| `APPROVAL_DECISION` | Approve eller reject av exakt proposal/revision/action | Giltig owner eller uttryckligen delegerad authority |
+| `APPROVAL_DECISION` | `APPROVE`, `REQUEST_CHANGE` eller `REJECT` av exakt proposal/revision/action; endast `APPROVE` kan öppna en gate | Giltig owner eller uttryckligen delegerad authority |
 | `DELEGATION_DECISION` | Skapa eller begränsa delegation | `OWNER_AUTHORITY` |
 | `REVOCATION_DECISION` | Återkalla authority, delegation, approval eller policy | Samma eller högre authority än källan |
 | `CANCELLATION_DECISION` | Stoppa en run eller single action | Authority som omfattar berört scope |
@@ -124,7 +124,7 @@ Följande åtta gates är kanoniska för detta packet:
 
 | `approval-gate-id` | Skyddar | Godkännare | Automatisk approval |
 |---|---|---|---|
-| `GATE_DEFINITION_PACK_APPROVAL` | Aktivering av sammanhängande definition packet | Endast `SYSTEM_OWNER` | Förbjuden |
+| `GATE_DEFINITION_PACK_APPROVAL` | Aktivering av sammanhängande definition packet; kräver löst `OOD-001` och bootstrap-verifierat decision proof bundet till exakt commit/hash | Endast `SYSTEM_OWNER` | Förbjuden |
 | `GATE_RUNTIME_IMPLEMENTATION` | Tillstånd att börja skapa runtimekod | Endast `SYSTEM_OWNER` | Förbjuden |
 | `GATE_UNDERSTANDING_APPROVAL` | Execution av en exakt contract revision | Owner eller explicit run-delegat | Förbjuden |
 | `GATE_HIGH_RISK_EXECUTION` | Högrisk- eller irreversibelt steg | Owner eller uttryckligen godkänd högriskdelegat | Förbjuden |
@@ -134,6 +134,8 @@ Följande åtta gates är kanoniska för detta packet:
 | `GATE_EXTERNAL_SIDE_EFFECT` | Extern sidoeffekt utanför förgodkänd reversibel policy | Owner eller explicit action-delegat | Förbjuden |
 
 Ett gate-resultat är `APPROVED`, `REJECTED`, `EXPIRED`, `REVOKED` eller `INVALIDATED`. Endast `APPROVED` med giltig authority och exakt versionsmatchning öppnar gaten.
+
+`REQUEST_CHANGE` är aldrig ett gate-resultat och öppnar ingen gate. Det är ett explicit beslut att en exakt revision ska ersättas av en ny immutable revision. Ett reversible default, en engine-output eller frånvaro av svar FÅR aldrig skapa ett gate-resultat eller någon authority.
 
 ## 10. Operationer som aldrig får auto-godkännas
 

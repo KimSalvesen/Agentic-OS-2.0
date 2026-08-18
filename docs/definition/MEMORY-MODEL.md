@@ -1,11 +1,11 @@
 Title: Memory Model
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar typed persistent records, provenance, statusmaskiner, retention och authority-gated memory elevation.
 Depends on: SYSTEM-BOUNDARIES.md; AUTHORITY-MODEL.md; RECURRING-TASKS.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Memory Model
@@ -69,7 +69,7 @@ content-hash: <hash>
 | `CLAIM` | Påstående som kräver validation och evidence | `Memory Store` |
 | `OWNER_DECISION` | Spegling av verifierat explicit owner/delegate decision; authority ligger i refererat authority record | `Memory Store` + `Approval Store` reference |
 | `PROJECT_FACT` | Gated, scoped och validerat fact för ett identifierat project | `Memory Store` |
-| `STANDARD` | Gated, versionerad och styrande norm inom angivet scope | `Memory Store` + source definition reference |
+| `STANDARD` | Typed mirror/index/reference till en versionerad core/source standard och dess giltiga activation decision; recordet är aldrig självständig normativ authority | `Memory Store` mirror + canonical source definition/authority reference |
 | `LEARNING_CANDIDATE` | Föreslagen generalisering som ännu inte är godkänd learning | `Memory Store` |
 | `APPROVED_LEARNING` | Gated och scopebunden learning med explicit approval | `Memory Store` |
 | `RUN_EVENT` | Append-only event enligt den kanoniska eventtaxonomin | `Event Ledger` |
@@ -98,10 +98,28 @@ content-hash: <hash>
 |---|---|---|
 | `OWNER_DECISION` | `ACTIVE`, `EXPIRED`, `REVOKED`, `SUPERSEDED`, `TOMBSTONED_REDACTED` | Skapas endast som `ACTIVE` från verifierat explicit decision; `ACTIVE → EXPIRED/REVOKED/SUPERSEDED`; payload raderas endast som redaction medan auditstub bevaras |
 | `PROJECT_FACT` | `ACTIVE`, `DISPUTED`, `EXPIRED`, `SUPERSEDED`, `TOMBSTONED` | Skapas endast som `ACTIVE` efter `GATE_MEMORY_ELEVATION`; `ACTIVE → DISPUTED/EXPIRED/SUPERSEDED/TOMBSTONED` |
-| `STANDARD` | `ACTIVE`, `DEPRECATED`, `REVOKED`, `SUPERSEDED`, `TOMBSTONED_REDACTED` | Skapas endast som `ACTIVE` efter giltigt `GATE_POLICY_ACTIVATION` och `GATE_MEMORY_ELEVATION`; ändring skapar ny version |
+| `STANDARD` | `ACTIVE`, `DEPRECATED`, `REVOKED`, `SUPERSEDED`, `TOMBSTONED_REDACTED` | Skapas endast som mirror efter giltigt `GATE_POLICY_ACTIVATION` och `GATE_MEMORY_ELEVATION`; `ACTIVE` beskriver mirror-indexering men skapar ingen authority; ändring skapar ny version |
 | `APPROVED_LEARNING` | `ACTIVE`, `DISPUTED`, `REVOKED`, `EXPIRED`, `SUPERSEDED`, `TOMBSTONED` | Skapas endast som `ACTIVE` från `LEARNING_CANDIDATE` efter `GATE_MEMORY_ELEVATION` |
 
 Status `ACTIVE` betyder inte obegränsad global sanning. Scope, validity och constraints MÅSTE fortfarande matcha retrieval och användning.
+
+Ett `STANDARD` record med status `ACTIVE` får styra behavior endast genom sin refererade, fortfarande giltiga canonical source definition och activation authority. Recordet MÅSTE utöver common envelope binda:
+
+```yaml
+standard-source:
+  definition-id: <canonical core/source definition id>
+  definition-version: <immutable version>
+  definition-hash: <exact content hash>
+  source-commit: <exact commit when applicable>
+activation:
+  decision-id: <exact POLICY_DECISION id>
+  authority-id: <validated authority record id>
+  gate-result-id: <GATE_POLICY_ACTIVATION result id>
+  valid-from: <timestamp>
+  valid-until: <timestamp or null>
+```
+
+Om source definition eller activation decision är missing, hash-mismatched, revoked, expired eller superseded MÅSTE mirror recordet uteslutas från governing retrieval. Revocation eller superseding projicerar `REVOKED` respektive `SUPERSEDED`; expiration gör mirroren ineffective genom `activation.valid-until` även om typen saknar en egen `EXPIRED`-status. Memory Store får aldrig hålla en standard styrande när dess canonical source inte längre är giltig.
 
 ### 4.3 Ledger- och receipt-records
 
@@ -122,7 +140,7 @@ Skapande av `OWNER_DECISION`, `PROJECT_FACT`, `STANDARD` eller `APPROVED_LEARNIN
 6. `GATE_MEMORY_ELEVATION: APPROVED`;
 7. nytt record-id och relation till källrecordet.
 
-För `STANDARD` krävs dessutom `GATE_POLICY_ACTIVATION: APPROVED`. Ett `OWNER_DECISION` skapas inte från AI-förslag utan från det verifierade beslutet och refererar dess authority record.
+För `STANDARD` krävs dessutom `GATE_POLICY_ACTIVATION: APPROVED`, exact source definition id/version/hash och exact activation decision/authority. Memory-recordets existens eller `ACTIVE`-status är inte authority; den kanoniska normen ligger alltid i den versionerade core/source definitionen tillsammans med den giltiga activation decision-kedjan. Ett `OWNER_DECISION` skapas inte från AI-förslag utan från det verifierade beslutet och refererar dess authority record.
 
 AI FÅR föreslå en statusövergång eller ett elevation proposal men FÅR INTE själv genomföra en authority-höjande övergång.
 
@@ -135,7 +153,7 @@ Följande är de enda authority-höjande paths som detta packet definierar:
 | `CLAIM:SUPPORTED` | nytt `PROJECT_FACT:ACTIVE` | Validation `PASS` + `GATE_MEMORY_ELEVATION` |
 | `OBSERVATION:VALIDATED` + supporting evidence | nytt `PROJECT_FACT:ACTIVE` | Validation `PASS` + `GATE_MEMORY_ELEVATION` |
 | `LEARNING_CANDIDATE:VALIDATED` | nytt `APPROVED_LEARNING:ACTIVE` | `GATE_MEMORY_ELEVATION` |
-| Godkänt standard proposal med source definition | nytt `STANDARD:ACTIVE` | `GATE_POLICY_ACTIVATION` + `GATE_MEMORY_ELEVATION` |
+| Godkänt standard proposal med exact source definition/version/hash | nytt `STANDARD:ACTIVE` mirror | `GATE_POLICY_ACTIVATION` + exact activation decision/authority + `GATE_MEMORY_ELEVATION` |
 | Verifierat explicit authority decision | nytt `OWNER_DECISION:ACTIVE` | Valid authority chain + `GATE_MEMORY_ELEVATION` för persistent mirror |
 
 Promotion muterar aldrig source recordets typ. Den skapar ett nytt record med egen provenance.
@@ -154,6 +172,7 @@ Följande transitions FÅR INTE ske:
 - mutation av immutable content, type, source eller tidigare status;
 - global retrieval av project-scoped record utan explicit tillåten scope;
 - återaktivering av `REVOKED`, `EXPIRED` eller `SUPERSEDED` record; ny version krävs.
+- användning av ett `STANDARD` mirror som självständig authority eller efter att refererad source/activation är missing, revoked, expired, hash-mismatched eller superseded.
 
 ## 8. Provenance, source och validation
 
@@ -174,6 +193,8 @@ Retrieval MÅSTE filtrera på:
 - confidentiality och data classification;
 - purpose limitation;
 - aktuell policyversion.
+
+För `STANDARD` MÅSTE retrieval dessutom dereference exact source definition hash/version och activation decision/authority och verifiera deras aktuella status. Mirror content får användas som index/cache endast om det matchar canonical source; vid mismatch gäller source, mirror exkluderas och `default-deny` tillämpas för governing behavior. Retrieval FÅR aldrig tolka mirrorens egen existens eller `ACTIVE`-status som självständig authority.
 
 Default retrieval inkluderar inte `REJECTED`, `REFUTED`, `EXPIRED`, `REVOKED`, `SUPERSEDED` eller tombstoned payload. Dessa KAN hämtas i audit-context när authority och behov finns.
 

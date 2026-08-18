@@ -1,11 +1,11 @@
 Title: Recurring Tasks
 Status: DRAFT
-Version: 0.1.0
+Version: 0.2.0
 Authority status: PROPOSED — NOT ACTIVE
 Owner: Kim Salvesen
 Canonical responsibility: Definierar record, mognadsflöde och approval- och verification-krav för återkommande arbetskandidater.
 Depends on: AUTHORITY-MODEL.md; WORK-AREAS.md
-Supersedes: None
+Supersedes: Draft 0.1.0 at commit 90551796d28ee454669261952a33402fbd18711f
 Last updated: 2026-08-17
 
 # Recurring Tasks
@@ -80,7 +80,7 @@ Approved betyder endast att taskmönstret erkänns som legitimt och återkommand
 
 Ett skill candidate är ett separat designförslag som refererar det godkända task-recordet. Det MÅSTE fortfarande genomgå hela skill-definitionens review, versionering, riskklassning, authority requirements, approval gates och acceptance enligt [SKILL-CONTRACT.md](SKILL-CONTRACT.md).
 
-I v0.1 FÅR inga nya skill candidates aktiveras; `project.bootstrap.v1` är den enda aktiva skillen.
+I avsedd v0.1-runtime FÅR inga nya skill candidates aktiveras; `project.bootstrap.v1` är den enda avsedda active skillen och förblir `PROPOSED — NOT ACTIVE` i detta draft.
 
 ## 4. Förbjuden automatisk upphöjning
 
