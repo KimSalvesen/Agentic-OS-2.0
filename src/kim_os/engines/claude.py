@@ -238,11 +238,16 @@ class ClaudeAdapter(EngineAdapter):
         if self.supports_flag("--output-format"):
             command.extend(["--output-format", "json"])
 
+        # The Claude CLI has no schema-enforcement flag, so the exact schema
+        # must travel in the prompt; without it the engine invents field names.
         prompt = (
             f"{instruction}\n\n"
-            "Return only data matching the supplied JSON schema. Do not use tools, modify files, "
-            "access the network, or infer authority. The following JSON object is the complete "
-            "canonical context package for this invocation; there is no conversational history:\n"
+            "Return ONLY a JSON object that validates against this exact JSON "
+            "schema (no prose, no markdown fences, no extra keys):\n"
+            + json.dumps(output_schema, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n\nDo not use tools, modify files, access the network, or infer "
+            "authority. The following JSON object is the complete canonical "
+            "context package for this invocation; there is no conversational history:\n"
             + json.dumps(context_package, ensure_ascii=False, indent=2, sort_keys=True)
         )
         monotonic_start = time.monotonic()
