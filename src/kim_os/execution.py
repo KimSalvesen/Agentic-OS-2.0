@@ -209,13 +209,77 @@ class ExecutionRuntime:
         package = workspace / "KIM-BOOTSTRAP" / "bootstrap-manifest.json"
         if not package.is_file():
             raise InvalidTransitionError("Bootstrap package manifest is missing")
+        return self._create_run(
+            workspace=workspace,
+            actor_label=actor_label,
+            payload=contract["payload"],
+            source={
+                "bootstrap-run-id": bootstrap_run_id,
+                "bootstrap-receipt-id": receipt["receipt-id"],
+                "source-contract-revision-id": contract["contract-revision-id"],
+                "source-contract-hash": contract["contract-hash"],
+            },
+        )
 
+    def create_execution_run_from_package(
+        self, *, workspace: Path, actor_label: str
+    ) -> dict[str, Any]:
+        """Existing-project minimum support: consume an on-disk KIM-BOOTSTRAP.
+
+        The package manifest and every artifact hash are verified; the
+        understanding-contract artifact supplies the frozen approved payload.
+        Nothing outside the selected workspace is read or written.
+        """
+
+        from .util import hash_file
+
+        package_dir = Path(workspace) / "KIM-BOOTSTRAP"
+        manifest_path = package_dir / "bootstrap-manifest.json"
+        if not manifest_path.is_file():
+            raise InvalidTransitionError("No KIM-BOOTSTRAP/bootstrap-manifest.json in workspace")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        supplied = manifest.get("manifest-hash")
+        material = {k: v for k, v in manifest.items() if k != "manifest-hash"}
+        if supplied != hash_json(material):
+            raise InvalidTransitionError("Bootstrap manifest hash mismatch")
+        contract_content = None
+        for artifact in manifest.get("artifacts", []):
+            artifact_path = Path(workspace) / artifact["relative-path"]
+            if not artifact_path.is_file() or hash_file(artifact_path) != artifact["sha256"]:
+                raise InvalidTransitionError(
+                    f"Bootstrap artifact failed verification: {artifact['relative-path']}"
+                )
+            if artifact["output-id"] == "understanding-contract":
+                contract_content = json.loads(artifact_path.read_text(encoding="utf-8"))[
+                    "content"
+                ]
+        if not contract_content or "payload" not in contract_content:
+            raise InvalidTransitionError("Bootstrap package lacks a usable understanding contract")
+        return self._create_run(
+            workspace=Path(workspace),
+            actor_label=actor_label,
+            payload=contract_content["payload"],
+            source={
+                "bootstrap-run-id": manifest.get("run-id"),
+                "bootstrap-receipt-id": None,
+                "bootstrap-package-manifest-hash": supplied,
+                "source-contract-revision-id": contract_content.get("contract-revision-id"),
+                "source-contract-hash": contract_content.get("contract-hash"),
+            },
+        )
+
+    def _create_run(
+        self,
+        *,
+        workspace: Path,
+        actor_label: str,
+        payload: dict[str, Any],
+        source: dict[str, Any],
+    ) -> dict[str, Any]:
         run_id = new_id("run")
         intent_content = {
-            "derived-from-run-id": bootstrap_run_id,
-            "derived-from-intent-id": bootstrap_run["intent-id"],
-            "derived-from-receipt-id": receipt["receipt-id"],
-            "project-purpose": contract["payload"]["goal"],
+            "derived-from": source,
+            "project-purpose": payload["goal"],
             "workspace-root": str(workspace),
             "actor-label": actor_label,
         }
@@ -234,9 +298,9 @@ class ExecutionRuntime:
             "parent-revision-id": None,
             "run-id": run_id,
             "change-reason": "EXECUTION_RUN_DERIVED_FROM_APPROVED_BOOTSTRAP_CONTRACT",
-            "source-contract-revision-id": contract["contract-revision-id"],
-            "source-contract-hash": contract["contract-hash"],
-            "payload": contract["payload"],
+            "source-contract-revision-id": source.get("source-contract-revision-id"),
+            "source-contract-hash": source.get("source-contract-hash"),
+            "payload": payload,
             "created-at": utc_now(),
         }
         # The derived revision gets its own hash over its own record; the frozen
@@ -315,8 +379,8 @@ class ExecutionRuntime:
             "execution-envelope-id": envelope_id,
             "execution-envelope-effective-status": "ACTIVE",
             "project-workspace": str(workspace),
-            "bootstrap-run-id": bootstrap_run_id,
-            "bootstrap-receipt-id": receipt["receipt-id"],
+            "bootstrap-run-id": source.get("bootstrap-run-id"),
+            "bootstrap-receipt-id": source.get("bootstrap-receipt-id"),
             "work-packages": {},
             "planner": None,
             "next-action": "PLAN_EXECUTION",
@@ -336,8 +400,7 @@ class ExecutionRuntime:
             "EXPERIMENTAL.EXECUTION_RUN_CREATED",
             actor={"type": "core", "id": "project-execute.experimental.v1"},
             payload={
-                "bootstrap-run-id": bootstrap_run_id,
-                "bootstrap-receipt-id": receipt["receipt-id"],
+                **source,
                 "contract-hash": contract_record["contract-hash"],
                 "owner-approval-action-id": action["action-id"],
                 "execution-envelope-id": envelope_id,

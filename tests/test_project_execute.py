@@ -208,6 +208,40 @@ class CreateAndPlanTests(ExecutionRuntimeTestBase):
         self.assertIn("KIM-BOOTSTRAP/**", records[0]["forbidden-paths"])
 
 
+class FromPackageTests(ExecutionRuntimeTestBase):
+    def test_execution_run_from_on_disk_package(self):
+        runtime, bootstrap_id, target = self.bootstrap_complete("frompkg")
+        execution, _ = self.execution_runtime(runtime, target)
+        run = execution.create_execution_run_from_package(
+            workspace=target, actor_label=self.actor
+        )
+        self.assertEqual("APPROVED", run["current-state"])
+        contract = execution.run_store.get_contract(run["run-id"])
+        source = runtime.run_store.get_contract(bootstrap_id)
+        self.assertEqual(source["payload"], contract["payload"])
+        self.assertEqual(source["contract-hash"], contract["source-contract-hash"])
+
+    def test_tampered_package_artifact_is_refused(self):
+        runtime, _, target = self.bootstrap_complete("frompkg-tamper")
+        scope_path = target / "KIM-BOOTSTRAP" / "scope.json"
+        scope_path.write_text(
+            scope_path.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+        )
+        execution, _ = self.execution_runtime(runtime, target)
+        with self.assertRaises(InvalidTransitionError):
+            execution.create_execution_run_from_package(
+                workspace=target, actor_label=self.actor
+            )
+
+    def test_workspace_without_package_is_refused(self):
+        runtime, _, target = self.bootstrap_complete("frompkg-missing")
+        execution, _ = self.execution_runtime(runtime, target)
+        with self.assertRaises(InvalidTransitionError):
+            execution.create_execution_run_from_package(
+                workspace=target.parent, actor_label=self.actor
+            )
+
+
 class ExecuteToOwnerResultTestTests(ExecutionRuntimeTestBase):
     def run_to_await(self, name):
         runtime, bootstrap_id, target = self.bootstrap_complete(name)

@@ -36,7 +36,19 @@ WP_RESULT_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": False,
-    "required": ["status", "files_changed", "commands_run", "evidence", "assumptions", "limitations"],
+    # Strict structured-output backends (Codex/OpenAI) require every property
+    # to be listed in `required`.
+    "required": [
+        "status",
+        "files_changed",
+        "commands_run",
+        "tests",
+        "evidence",
+        "assumptions",
+        "limitations",
+        "findings",
+        "recommended_next_action",
+    ],
     "properties": {
         "status": {"type": "string", "enum": ["COMPLETED", "PARTIAL", "FAILED"]},
         "files_changed": {"type": "array", "items": {"type": "string"}},
@@ -259,7 +271,9 @@ class ExecutionSupervisor:
             instruction=instruction,
         )
         if not result.ok or result.normalized is None:
-            failure = result.failure or {"failure-code": "ENGINE_RESULT_MISSING"}
+            failure = dict(result.failure or {"failure-code": "ENGINE_RESULT_MISSING"})
+            failure["stderr-tail"] = (result.stderr or "")[-800:]
+            failure["stdout-tail"] = (result.stdout or "")[-800:]
             return {"ok": False, "failure": failure, "provenance": result.provenance}
         return {"ok": True, "normalized": result.normalized, "provenance": result.provenance}
 

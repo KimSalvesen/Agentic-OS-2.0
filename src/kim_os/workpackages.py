@@ -101,7 +101,7 @@ EXECUTION_PLAN_SCHEMA: dict[str, Any] = {
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
-                            "required": ["criterion_id", "rule"],
+                            "required": ["criterion_id", "rule", "verification_command"],
                             "properties": {
                                 "criterion_id": {"type": "string", "minLength": 1},
                                 "rule": {"type": "string", "minLength": 1},
@@ -118,7 +118,7 @@ EXECUTION_PLAN_SCHEMA: dict[str, Any] = {
                     "engine_requirement": {
                         "type": "object",
                         "additionalProperties": False,
-                        "required": ["role", "write"],
+                        "required": ["role", "write", "structured_output"],
                         "properties": {
                             "role": {"type": "string", "enum": list(WP_ENGINE_ROLES)},
                             "write": {"type": "boolean"},
