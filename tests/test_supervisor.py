@@ -373,6 +373,32 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual("QUEUED", states[wps[3]["wp-id"]]["state"])
         self.assertEqual(3, len(notes))
 
+    def test_cache_artifacts_are_ignored_by_snapshot_and_unblock_scope_blockers(self):
+        from kim_os.supervisor import is_ignorable_workspace_artifact
+
+        self.assertTrue(is_ignorable_workspace_artifact("tests/unit/__pycache__/x.pyc"))
+        self.assertTrue(is_ignorable_workspace_artifact(".pytest_cache/v/cache/lastfailed"))
+        self.assertTrue(is_ignorable_workspace_artifact("pkg/mod.pyc"))
+        self.assertFalse(is_ignorable_workspace_artifact("src/app.py"))
+        wp = make_wp(1)
+        blocked = ExecutionSupervisor.bootstrap_states([wp])[wp["wp-id"]]
+        blocked["state"] = "BLOCKED"
+        blocked["blocker"] = {
+            "blocker-reason": "SCOPE_VIOLATION",
+            "detail": {"paths": ["tests/__pycache__/t.pyc", "a/b/__pycache__/c.pyc"]},
+        }
+        states, notes = ExecutionSupervisor.recover_states([wp], {wp["wp-id"]: blocked})
+        self.assertEqual("READY", states[wp["wp-id"]]["state"])
+        self.assertIsNone(states[wp["wp-id"]]["blocker"])
+
+        real = dict(blocked)
+        real["blocker"] = {
+            "blocker-reason": "SCOPE_VIOLATION",
+            "detail": {"paths": ["secrets/token.txt", "x/__pycache__/y.pyc"]},
+        }
+        states, _ = ExecutionSupervisor.recover_states([wp], {wp["wp-id"]: real})
+        self.assertEqual("BLOCKED", states[wp["wp-id"]]["state"])
+
     def test_recover_states_rejects_state_not_bound_to_record(self):
         wp = make_wp(1)
         persisted = {wp["wp-id"]: {"state": "VERIFIED", "record-hash": "f" * 64}}

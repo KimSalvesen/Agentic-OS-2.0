@@ -116,6 +116,19 @@ def _matches_any(relative: str, globs: list[str]) -> bool:
     return False
 
 
+# Local build/test caches are byproducts of KIM OS running verification
+# commands, never engine scope escapes; they carry no authority or evidence.
+_IGNORED_SNAPSHOT_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+_IGNORED_SNAPSHOT_SUFFIXES = (".pyc", ".pyo")
+
+
+def is_ignorable_workspace_artifact(relative: str) -> bool:
+    parts = _norm(relative).split("/")
+    if any(part in _IGNORED_SNAPSHOT_DIRS for part in parts):
+        return True
+    return relative.endswith(_IGNORED_SNAPSHOT_SUFFIXES)
+
+
 def workspace_snapshot(workspace: Path) -> dict[str, float]:
     """Cheap mtime+size fingerprint; scope decisions rehash only changes."""
 
@@ -123,6 +136,8 @@ def workspace_snapshot(workspace: Path) -> dict[str, float]:
     for path in workspace.rglob("*"):
         if path.is_file() and ".git" not in path.parts:
             relative = _norm(str(path.relative_to(workspace)))
+            if is_ignorable_workspace_artifact(relative):
+                continue
             stat = path.stat()
             snapshot[relative] = stat.st_mtime_ns + stat.st_size
     return snapshot
@@ -211,6 +226,23 @@ class ExecutionSupervisor:
             elif interrupted in {"TESTING", "REVIEWING"}:
                 state["state"] = "TESTING"
                 notes.append(f"{wp_id}: interrupted {interrupted}; deterministic re-test")
+            elif interrupted == "BLOCKED":
+                blocker = state.get("blocker") or {}
+                violating = (blocker.get("detail") or {}).get("paths") or []
+                if (
+                    blocker.get("blocker-reason") == "SCOPE_VIOLATION"
+                    and violating
+                    and all(is_ignorable_workspace_artifact(path) for path in violating)
+                ):
+                    # The recorded violation consists solely of local build/test
+                    # cache byproducts; the blocker is defect evidence, not an
+                    # engine scope escape, so the package may run again.
+                    state["state"] = "READY"
+                    state["blocker"] = None
+                    notes.append(
+                        f"{wp_id}: SCOPE_VIOLATION covered only ignorable cache "
+                        "artifacts; re-queued as READY"
+                    )
             states[wp_id] = state
         return states, notes
 
