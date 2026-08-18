@@ -30,8 +30,8 @@ WORKSPACE = Path(r"C:\Users\Admin\Documents\00_Projekt\ToolHolderVision-001")
 
 def main() -> int:
     resume_id = None
-    if len(sys.argv) == 3 and sys.argv[1] == "--resume":
-        resume_id = sys.argv[2]
+    if "--resume" in sys.argv:
+        resume_id = sys.argv[sys.argv.index("--resume") + 1]
     paths = RuntimePaths.create(None)
     adapters = {
         "claude": ClaudeAdapter(paths, REPO, timeout_seconds=900),
@@ -54,7 +54,13 @@ def main() -> int:
         resumed = execution.resume(resume_id)
         print(f"[pilot] resume-type: {resumed['resume-type']}")
         if resumed["resume-type"] == "EXECUTE":
-            outcome = execution.execute(resume_id, resumed=True)
+            run_state = execution.run_store.get(resume_id)
+            if run_state["current-state"] == "BLOCKED" and "--replan" in sys.argv:
+                new_records = execution.replan_blocked(resume_id)
+                print(f"[pilot] replanned: {len(new_records)} new work packages")
+                outcome = execution.execute(resume_id)
+            else:
+                outcome = execution.execute(resume_id, resumed=True)
         elif resumed["resume-type"] == "PLAN_REQUIRED":
             execution.plan(resume_id)
             outcome = execution.execute(resume_id)

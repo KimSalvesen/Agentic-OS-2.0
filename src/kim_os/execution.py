@@ -569,33 +569,7 @@ class ExecutionRuntime:
         if plan is None:
             plan = self._fallback_plan(contract)
 
-        records = []
-        for index, item in enumerate(plan["work_packages"], start=1):
-            forbidden = list(item.get("forbidden_paths", []))
-            for required in DEFAULT_WP_FORBIDDEN_PATHS:
-                if required not in forbidden:
-                    forbidden.append(required)
-            item = {**item, "forbidden_paths": forbidden}
-            record = build_work_package(
-                run=run,
-                contract=contract,
-                envelope=envelope,
-                plan_item=item,
-                wp_number=index,
-            )
-            self.wp_store.save(record)
-            records.append(record)
-            self._emit(
-                run,
-                "EXPERIMENTAL.WP_CREATED",
-                actor={"type": "core", "id": "project-execute.experimental.v1"},
-                payload={
-                    "wp-id": record["wp-id"],
-                    "record-hash": record["record-hash"],
-                    "goal": record["goal"],
-                    "dependencies": record["dependencies"],
-                },
-            )
+        records = self._persist_plan(run, contract, envelope, plan, offset=0)
         run["planner"] = planner_meta
         run["parked-criteria"] = list(plan.get("owner_parked_criteria", []))
         run["work-packages"] = {
@@ -621,6 +595,220 @@ class ExecutionRuntime:
             to_state="PLANNED",
         )
         return records
+
+    def _persist_plan(
+        self,
+        run: dict[str, Any],
+        contract: dict[str, Any],
+        envelope: dict[str, Any],
+        plan: dict[str, Any],
+        *,
+        offset: int,
+    ) -> list[dict[str, Any]]:
+        records = []
+        for index, item in enumerate(plan["work_packages"], start=offset + 1):
+            forbidden = list(item.get("forbidden_paths", []))
+            for required in DEFAULT_WP_FORBIDDEN_PATHS:
+                if required not in forbidden:
+                    forbidden.append(required)
+            # Plan dependencies are batch-relative indices; records store them
+            # relative to the absolute work package numbering.
+            dependencies = [int(dep) + offset for dep in item.get("dependencies", [])]
+            item = {**item, "forbidden_paths": forbidden, "dependencies": dependencies}
+            record = build_work_package(
+                run=run,
+                contract=contract,
+                envelope=envelope,
+                plan_item=item,
+                wp_number=index,
+            )
+            self.wp_store.save(record)
+            records.append(record)
+            self._emit(
+                run,
+                "EXPERIMENTAL.WP_CREATED",
+                actor={"type": "core", "id": "project-execute.experimental.v1"},
+                payload={
+                    "wp-id": record["wp-id"],
+                    "record-hash": record["record-hash"],
+                    "goal": record["goal"],
+                    "dependencies": record["dependencies"],
+                },
+            )
+        return records
+
+    def replan_blocked(self, run_id: str) -> list[dict[str, Any]]:
+        """Autonomous replanning of a blocked run's unresolved work.
+
+        The contract and its acceptance criteria stay frozen; the plan is
+        KIM OS execution metadata. Verified work packages are kept, the
+        planning engine receives the blocker evidence, and the unresolved
+        packages are cancelled and superseded by the validated new plan.
+        Fails closed: an invalid new plan leaves the run BLOCKED.
+        """
+
+        from .workpackages import validate_wp_transition
+
+        run = self._get_run(run_id)
+        if run["current-state"] != "BLOCKED":
+            raise InvalidTransitionError("Replanning requires a BLOCKED execution run")
+        contract, envelope, approval = self._governing_records(run)
+        states = run.get("work-packages", {})
+        records = self.wp_store.list(run_id)
+        verified = [
+            record
+            for record in records
+            if states.get(record["wp-id"], {}).get("state") == "VERIFIED"
+        ]
+        unresolved = [
+            record
+            for record in records
+            if states.get(record["wp-id"], {}).get("state")
+            not in {"VERIFIED", "CANCELLED"}
+        ]
+        covered_by_verified = {
+            criterion["criterion-id"]
+            for record in verified
+            for criterion in record["acceptance-criteria"]
+        }
+        parked_ids = {
+            entry.get("criterion_id") for entry in run.get("parked-criteria", [])
+        }
+        remaining_mandatory = [
+            item["criterion_id"]
+            for item in contract["payload"]["acceptance_criteria"]
+            if item.get("severity") == "MANDATORY"
+            and item["criterion_id"] not in covered_by_verified
+            and item["criterion_id"] not in parked_ids
+        ]
+        decision = self.router.route(role="PLANNING")
+        package = {
+            "context-package-id": new_id("ctx"),
+            "context-role": "PLANNING",
+            "run-id": run_id,
+            "intent-id": run["intent-id"],
+            "contract-revision-id": contract["contract-revision-id"],
+            "contract-hash": contract["contract-hash"],
+            "workspace-root": run["project-workspace"],
+            "goal": contract["payload"]["goal"],
+            "scope": contract["payload"]["scope"],
+            "out-of-scope": contract["payload"]["out_of_scope"],
+            "acceptance-criteria": contract["payload"]["acceptance_criteria"],
+            "verification-plan": contract["payload"]["verification_plan"],
+            "replan-context": {
+                "already-verified-work": [
+                    {
+                        "wp-id": record["wp-id"],
+                        "goal": record["goal"],
+                        "acceptance-criteria": record["acceptance-criteria"],
+                    }
+                    for record in verified
+                ],
+                "already-parked-criteria": run.get("parked-criteria", []),
+                "blocked-evidence": [
+                    {
+                        "wp-id": record["wp-id"],
+                        "goal": record["goal"],
+                        "verification-commands": record["verification-commands"],
+                        "blocker": states.get(record["wp-id"], {}).get("blocker"),
+                        "attempts": [
+                            {
+                                "phase": attempt.get("phase"),
+                                "hypothesis": attempt.get("hypothesis"),
+                            }
+                            for attempt in states.get(record["wp-id"], {}).get(
+                                "attempts", []
+                            )
+                        ],
+                    }
+                    for record in unresolved
+                ],
+                "remaining-mandatory-criteria": remaining_mandatory,
+            },
+            "constraints": {
+                "allowed-path-rule": "workspace-relative globs only",
+                "forbidden-paths": DEFAULT_WP_FORBIDDEN_PATHS,
+                "max-work-packages": 12,
+            },
+        }
+        package["package-hash"] = hash_json(package)
+        result = decision.adapter.invoke(
+            role=decision.adapter_role,
+            context_package=package,
+            output_schema=EXECUTION_PLAN_SCHEMA,
+            instruction=(
+                "The previous plan blocked on the evidence in replan-context. "
+                "Produce a corrected plan covering ONLY the remaining work: do "
+                "not repeat already-verified work packages; every verification "
+                "command must be runnable inside its own work package's allowed "
+                "paths; every remaining mandatory criterion must be covered or, "
+                "only when physically unverifiable, listed in owner_parked_criteria. "
+                "The frozen acceptance criteria may never be weakened."
+            ),
+        )
+        if not result.ok or not result.normalized:
+            raise InvalidTransitionError(
+                "Replanning engine invocation failed; run stays BLOCKED"
+            )
+        errors = self._plan_errors(result.normalized, remaining_mandatory)
+        if errors:
+            raise InvalidTransitionError(
+                "Replanning produced an invalid plan; run stays BLOCKED: "
+                + "; ".join(errors)
+            )
+        for record in unresolved:
+            state = states[record["wp-id"]]
+            validate_wp_transition(state["state"], "CANCELLED")
+            previous = state["state"]
+            state["state"] = "CANCELLED"
+            self._emit(
+                run,
+                "EXPERIMENTAL.WP_STATE_CHANGED",
+                actor={"type": "core", "id": "project-execute.experimental.v1"},
+                payload={
+                    "wp-id": record["wp-id"],
+                    "from": previous,
+                    "to": "CANCELLED",
+                    "reason": "SUPERSEDED_BY_REPLAN",
+                },
+            )
+        new_records = self._persist_plan(
+            run, contract, envelope, result.normalized, offset=len(records)
+        )
+        merged_parked = {
+            entry.get("criterion_id"): entry for entry in run.get("parked-criteria", [])
+        }
+        for entry in result.normalized.get("owner_parked_criteria", []):
+            merged_parked.setdefault(entry.get("criterion_id"), entry)
+        run["parked-criteria"] = list(merged_parked.values())
+        for record in new_records:
+            states[record["wp-id"]] = {
+                "wp-id": record["wp-id"],
+                "state": "QUEUED",
+                "record-hash": record["record-hash"],
+                "attempts": [],
+                "repair-loops": 0,
+                "blocker": None,
+                "assigned-engine": None,
+                "started-at": None,
+                "ended-at": None,
+            }
+        run["work-packages"] = states
+        run["blocker"] = None
+        run["next-action"] = "EXECUTE"
+        self._emit(
+            run,
+            "RUN_UNBLOCKED",
+            actor={"type": "core", "id": "project-execute.experimental.v1"},
+            payload={
+                "reason": "AUTONOMOUS_REPLAN",
+                "cancelled-work-packages": [record["wp-id"] for record in unresolved],
+                "new-work-packages": [record["wp-id"] for record in new_records],
+                "planner-engine": decision.engine_id,
+            },
+            to_state="PLANNED",
+        )
+        return new_records
 
     # ------------------------------------------------------------ execution
 

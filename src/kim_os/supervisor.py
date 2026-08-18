@@ -409,11 +409,15 @@ class ExecutionSupervisor:
             ],
             "failed": [wp_id for wp_id, state in states.items() if state["state"] == "FAILED"],
         }
+        # Work packages cancelled by a replan are superseded, not outstanding.
+        active_count = sum(
+            1 for state in states.values() if state["state"] != "CANCELLED"
+        )
         summary["complete"] = (
             not stopped
             and not summary["blocked"]
             and not summary["failed"]
-            and len(summary["verified"]) == len(work_packages)
+            and len(summary["verified"]) == active_count
         )
         return summary
 

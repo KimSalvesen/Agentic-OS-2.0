@@ -432,6 +432,87 @@ class BlockedStopAndResumeTests(ExecutionRuntimeTestBase):
         self.assertEqual("NOT_REACHED", report["verification-result"])
         self.assertTrue(report["owner-decisions-parked"])
 
+    def test_replan_blocked_cancels_unresolved_and_reaches_awaiting(self):
+        def broken(engine, role, package):
+            (engine.workspace / "check.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            return engine._result(role, package, {
+                "status": "COMPLETED",
+                "files_changed": ["check.py", utc_now()],
+                "commands_run": [], "evidence": [], "assumptions": ["same"], "limitations": [],
+            })
+
+        def planner(engine, role, package):
+            if package.get("replan-context"):
+                return engine._result(role, package, {
+                    "owner_parked_criteria": [],
+                    "work_packages": [{
+                        "goal": "Corrected package",
+                        "inputs": [],
+                        "allowed_paths": ["**"],
+                        "forbidden_paths": [],
+                        "acceptance_criteria": [
+                            {"criterion_id": "AC-01", "rule": "fixed"},
+                            {"criterion_id": "AC-02", "rule": "fixed too"},
+                        ],
+                        "verification_commands": ["python check2.py"],
+                        "dependencies": [],
+                        "risk": "STANDARD",
+                        "engine_requirement": {"role": "EXECUTION", "write": True},
+                    }],
+                })
+            return engine._result(role, package, {
+                "owner_parked_criteria": [],
+                "work_packages": [{
+                    "goal": "Broken",
+                    "inputs": [],
+                    "allowed_paths": ["**"],
+                    "forbidden_paths": [],
+                    "acceptance_criteria": [
+                        {"criterion_id": "AC-01", "rule": "never"},
+                        {"criterion_id": "AC-02", "rule": "never"},
+                    ],
+                    "verification_commands": ["python check.py"],
+                    "dependencies": [],
+                    "risk": "STANDARD",
+                    "engine_requirement": {"role": "EXECUTION", "write": True},
+                }],
+            })
+
+        runtime, bootstrap_id, target = self.bootstrap_complete("replan")
+        execution, adapters = self.execution_runtime(
+            runtime,
+            target,
+            behaviors_by_engine={
+                "claude": {"PLANNING": planner},
+                "codex": {"EXECUTION": broken},
+            },
+        )
+        run = execution.create_execution_run(
+            bootstrap_runtime=runtime, bootstrap_run_id=bootstrap_id, actor_label=self.actor
+        )
+        execution.plan(run["run-id"])
+        outcome = execution.execute(run["run-id"])
+        self.assertEqual("BLOCKED", outcome["run"]["current-state"])
+
+        def fixed_execution(engine, role, package):
+            (engine.workspace / "check2.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            return engine._result(role, package, {
+                "status": "COMPLETED",
+                "files_changed": ["check2.py"],
+                "commands_run": [], "evidence": [], "assumptions": [], "limitations": [],
+            })
+
+        adapters["codex"].behaviors["EXECUTION"] = fixed_execution
+        new_records = execution.replan_blocked(run["run-id"])
+        self.assertEqual(1, len(new_records))
+        self.assertEqual(2, new_records[0]["wp-number"])
+        outcome = execution.execute(run["run-id"])
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", outcome["run"]["current-state"])
+        states = outcome["run"]["work-packages"]
+        self.assertEqual("CANCELLED", states["wp-" + run["run-id"] + "-001"]["state"])
+        self.assertEqual("VERIFIED", states[new_records[0]["wp-id"]]["state"])
+        self.assertTrue(execution.ledger.verify(run["run-id"]).valid)
+
     def test_stop_terminates_and_refuses_resume(self):
         runtime, bootstrap_id, target = self.bootstrap_complete("stopflow")
         execution, _ = self.execution_runtime(runtime, target)
