@@ -1,0 +1,8 @@
+[project]
+name = "kim-cadcam-agentic-os-experimental"
+version = "0.1.0"
+description = "KIM OS Launcher v0.1 EXPERIMENTAL_RUNTIME"
+requires-python = ">=3.10"
+
+[tool.unittest]
+start-directory = "tests"

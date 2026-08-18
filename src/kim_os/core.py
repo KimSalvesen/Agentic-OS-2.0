@@ -1,0 +1,1264 @@
+"""Experimental orchestration core for intent-to-receipt project bootstrap runs."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+from .checkpoints import CheckpointManager
+from .contracts import (
+    UNDERSTANDING_SCHEMA,
+    blocking_questions,
+    build_context_package,
+    validate_understanding,
+)
+from .engines import CodexAdapter, EngineAdapter, EngineRegistry, MockAdapter
+from .errors import (
+    CheckpointValidationError,
+    EngineInvocationError,
+    ExistingProjectError,
+    InvalidTransitionError,
+    WorkspaceBoundaryError,
+)
+from .events import EventLedger
+from .registry import NavigationManifest, SkillRegistry
+from .settings import SettingsStore
+from .skills import ProjectBootstrapSkill
+from .state import RuntimePaths
+from .stores import (
+    DisabledMemoryStore,
+    FileApprovalStore,
+    FileCheckpointStore,
+    FileReceiptStore,
+    FileRunStore,
+)
+from .util import contract_hash, hash_json, hash_text, new_id, normalize_path, utc_now
+from .verification import BootstrapVerifier
+
+
+TERMINAL_STATES = {"COMPLETE", "FAILED", "CANCELLED", "SUPERSEDED"}
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "DRAFT": {"INTENT_REGISTERED", "CANCELLED"},
+    "INTENT_REGISTERED": {"UNDERSTANDING", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "UNDERSTANDING": {"AWAITING_OWNER_APPROVAL", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "AWAITING_OWNER_APPROVAL": {"APPROVED", "UNDERSTANDING", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "APPROVED": {"PLANNED", "UNDERSTANDING", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "PLANNED": {"RUNNING", "UNDERSTANDING", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "RUNNING": {"VERIFYING", "FAILED", "BLOCKED", "CANCELLED"},
+    "VERIFYING": {"COMPLETE", "VERIFICATION_FAILED", "FAILED", "BLOCKED", "CANCELLED"},
+    "VERIFICATION_FAILED": {"PLANNED", "UNDERSTANDING", "FAILED", "BLOCKED", "CANCELLED", "SUPERSEDED"},
+    "BLOCKED": {"UNDERSTANDING", "AWAITING_OWNER_APPROVAL", "APPROVED", "PLANNED", "FAILED", "CANCELLED", "SUPERSEDED"},
+    "COMPLETE": set(),
+    "FAILED": set(),
+    "CANCELLED": set(),
+    "SUPERSEDED": set(),
+}
+
+
+class KimRuntime:
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        paths: RuntimePaths,
+        adapter: EngineAdapter,
+        engine_id: str,
+    ) -> None:
+        self.repo_root = repo_root.resolve(strict=False)
+        self.paths = paths
+        self.run_store = FileRunStore(paths)
+        self.approval_store = FileApprovalStore(paths)
+        self.receipt_store = FileReceiptStore(paths)
+        self.checkpoint_store = FileCheckpointStore(paths)
+        self.memory_store = DisabledMemoryStore()
+        self.ledger = EventLedger(paths)
+        self.skill_registry = SkillRegistry()
+        self.navigation_manifest = NavigationManifest()
+        self.settings = SettingsStore(paths)
+        self.adapter = adapter
+        self.engine_id = engine_id
+        self.engines = EngineRegistry({engine_id: adapter})
+        self.skill = ProjectBootstrapSkill(self.repo_root, paths.root)
+        self.checkpoints = CheckpointManager(
+            self.run_store,
+            self.approval_store,
+            self.checkpoint_store,
+            self.ledger,
+        )
+        self.verifier = BootstrapVerifier(adapter)
+
+    @classmethod
+    def create(
+        cls,
+        repo_root: Path,
+        *,
+        state_root: Path | None = None,
+        adapter: EngineAdapter | None = None,
+        use_mock: bool = False,
+        mock_verification_result: str = "PASS",
+    ) -> "KimRuntime":
+        paths = RuntimePaths.create(state_root)
+        if adapter is not None:
+            selected = adapter
+            engine_id = adapter.detect().engine_id
+        elif use_mock:
+            selected = MockAdapter(mock_verification_result)
+            engine_id = "mock"
+        else:
+            selected = CodexAdapter(paths, repo_root)
+            engine_id = "codex"
+        return cls(repo_root=repo_root, paths=paths, adapter=selected, engine_id=engine_id)
+
+    def _save_event_projection(self, run: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
+        run["event-cursor"] = event["sequence"]
+        run["event-chain-head"] = event["event-hash"]
+        run["last-event"] = event["event-type"]
+        run["updated-at"] = event["timestamp"]
+        if event.get("to-state"):
+            run["current-state"] = event["to-state"]
+        self.run_store.save_projection(run)
+        return event
+
+    def _emit(
+        self,
+        run: dict[str, Any],
+        event_type: str,
+        *,
+        actor: dict[str, str],
+        payload: dict[str, Any],
+        to_state: str | None = None,
+        causation_id: str | None = None,
+        contract_revision_id: str | None = None,
+        artifact_refs: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        current = run["current-state"]
+        if to_state and to_state != current:
+            if to_state not in ALLOWED_TRANSITIONS.get(current, set()):
+                raise InvalidTransitionError(f"Forbidden transition: {current} -> {to_state}")
+        event = self.ledger.append(
+            run_id=run["run-id"],
+            intent_id=run["intent-id"],
+            event_type=event_type,
+            actor=actor,
+            payload=payload,
+            causation_id=causation_id,
+            from_state=current,
+            to_state=to_state,
+            contract_revision_id=contract_revision_id or run.get("contract-revision-id"),
+            artifact_refs=artifact_refs,
+        )
+        return self._save_event_projection(run, event)
+
+    def create_project_run(self, intent_content: dict[str, Any]) -> dict[str, Any]:
+        required = {"project-purpose", "requested-workspace", "constraints", "actor-label"}
+        missing = sorted(required - set(intent_content))
+        if missing:
+            raise ValueError(f"Missing intent fields: {', '.join(missing)}")
+        workspace = normalize_path(str(intent_content["requested-workspace"]))
+        self.skill.validate_workspace(workspace)
+        intent_id = new_id("intent")
+        run_id = new_id("run")
+        skill = self.skill_registry.get("project.bootstrap.v1")
+        content = deepcopy(intent_content)
+        content["normalized-workspace"] = str(workspace)
+        content.setdefault("project-name", workspace.name)
+        content.setdefault("known-constraints", content.get("constraints", []))
+        content.setdefault("risk-level", "STANDARD")
+        content.setdefault("desired-engine", self.engine_id)
+        content.setdefault("technical-environment", "Not specified")
+        content.setdefault("additional-context", "")
+        content.setdefault("git-init-requested", False)
+        if content["desired-engine"] != self.engine_id:
+            raise ValueError(
+                f"Engine {content['desired-engine']} has no implemented v0.1 adapter; use {self.engine_id}"
+            )
+        intent = {
+            "intent-id": intent_id,
+            "run-id": run_id,
+            "record-version": "1.0.0-experimental",
+            "content": content,
+            "content-hash": hash_json(content),
+            "recorded-at": utc_now(),
+            "mode": "EXPERIMENTAL",
+        }
+        intent["record-hash"] = hash_json(intent)
+        now = utc_now()
+        run: dict[str, Any] = {
+            "run-id": run_id,
+            "intent-id": intent_id,
+            "skill-id": skill["skill-id"],
+            "skill-version": skill["skill-version"],
+            "skill-contract-hash": skill["contract-hash"],
+            "skill-definition-status": skill["definition-status"],
+            "runtime-skill-status": skill["runtime-status"],
+            "mode": "EXPERIMENTAL",
+            "current-state": "DRAFT",
+            "project-name": content["project-name"],
+            "project-workspace": str(workspace),
+            "engine": self.engine_id,
+            "contract-revision-id": None,
+            "approved-contract-revision-id": None,
+            "experimental-approval-action-id": None,
+            "understanding-producer": {
+                "adapter-id": None,
+                "adapter-version": None,
+                "engine-identity": None,
+                "context-package-id": None,
+            },
+            "executor": None,
+            "verifier": None,
+            "event-cursor": 0,
+            "event-chain-head": "GENESIS",
+            "latest-verified-checkpoint-id": None,
+            "verification-status": "NOT_STARTED",
+            "artifacts": [],
+            "blocker": None,
+            "next-action": "REGISTER_INTENT",
+            "created-at": now,
+            "updated-at": now,
+            "started-at": now,
+            "ended-at": None,
+            "formal-owner-signing": "NOT IMPLEMENTED",
+            "persistent-governing-memory": "DISABLED",
+        }
+        self.run_store.create(run)
+        self._emit(
+            run,
+            "RUN_DRAFTED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"mode": "EXPERIMENTAL", "skill-contract-hash": skill["contract-hash"]},
+        )
+        self.run_store.save_intent(run_id, intent)
+        run["next-action"] = "START_UNDERSTANDING"
+        self._emit(
+            run,
+            "INTENT_REGISTERED",
+            actor={"type": "human", "id": content["actor-label"]},
+            payload={"intent-hash": intent["content-hash"], "immutable": True},
+            to_state="INTENT_REGISTERED",
+        )
+        self._emit(
+            run,
+            "UNDERSTANDING_STARTED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"execution-authority": False, "mode": "EXPERIMENTAL"},
+            to_state="UNDERSTANDING",
+        )
+        return self._generate_contract(run, parent=None, human_inputs=[], reason="Initial understanding")
+
+    def _save_invocation_summary(self, run: dict[str, Any], result: Any) -> None:
+        record = {
+            "invocation-id": result.invocation_id,
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "role": result.role,
+            "context-package-id": result.context_package_id,
+            "ok": result.ok,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "exit-code": result.exit_code,
+            "failure": result.failure,
+            "provenance": result.provenance,
+            "normalized-result-hash": hash_json(result.normalized) if result.normalized is not None else None,
+        }
+        self.run_store.save_invocation(run["run-id"], record)
+
+    def _generate_contract(
+        self,
+        run: dict[str, Any],
+        *,
+        parent: dict[str, Any] | None,
+        human_inputs: list[dict[str, Any]],
+        reason: str,
+        revision_id: str | None = None,
+    ) -> dict[str, Any]:
+        if run["current-state"] != "UNDERSTANDING":
+            raise InvalidTransitionError("Contract generation requires UNDERSTANDING state")
+        intent = self.run_store.get_intent(run["run-id"])
+        capability = self.adapter.detect()
+        selection_payload = {
+            "selection-role": "UNDERSTANDING",
+            "adapter-id": self.adapter.adapter_id,
+            "adapter-version": self.adapter.adapter_version,
+            "engine-identity": {
+                "engine-family": capability.engine_id,
+                "client-version": capability.client_version,
+                "model-id": "UNKNOWN",
+                "model-version": "UNKNOWN",
+            },
+            "formal-authority": False,
+        }
+        selection = self._emit(
+            run,
+            "ADAPTER_SELECTED",
+            actor={"type": "core", "id": "engine-registry.experimental.v1"},
+            payload=selection_payload,
+        )
+        context = build_context_package(
+            role="UNDERSTANDING",
+            run=run,
+            intent=intent,
+            adapter_id=self.adapter.adapter_id,
+            adapter_version=self.adapter.adapter_version,
+            supplemental_inputs=human_inputs,
+            contract=parent,
+            extra={
+                "selection-event-id": selection["event-id"],
+                "previous-contract": parent,
+                "revision-reason": reason,
+            },
+        )
+        result = self.adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=context,
+            output_schema=UNDERSTANDING_SCHEMA,
+            instruction=(
+                "Create a proposed understanding contract for a new project. Separate verified facts from "
+                "assumptions, expose all decisive questions and reversible defaults, keep high-risk or external "
+                "actions out of scope, and do not claim owner authority. Use supplemental inputs exactly when present."
+            ),
+        )
+        self._save_invocation_summary(run, result)
+        if not result.ok or result.normalized is None:
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "ENGINE_UNAVAILABLE",
+                "blocked-from-state": "UNDERSTANDING",
+                "execution-started": False,
+                "verified-checkpoint-id": None,
+                "missing-or-failed-guard": "UNDERSTANDING_ADAPTER",
+                "resolution-condition": "A compatible engine invocation must succeed",
+            }
+            run["blocker"] = blocker
+            run["next-action"] = "RESOLVE_ENGINE_FAILURE"
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={"blocker": blocker, "failure": result.failure},
+                to_state="BLOCKED",
+            )
+            raise EngineInvocationError(result.stderr or "Understanding adapter failed")
+        errors = validate_understanding(result.normalized)
+        if errors:
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "UNDERSTANDING_SCHEMA_INVALID",
+                "blocked-from-state": "UNDERSTANDING",
+                "execution-started": False,
+                "verified-checkpoint-id": None,
+                "missing-or-failed-guard": "CONTRACT_SCHEMA",
+                "resolution-condition": "Engine must return a complete normalized contract",
+            }
+            run["blocker"] = blocker
+            run["next-action"] = "RESOLVE_ENGINE_FAILURE"
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "contract-normalizer.experimental.v1"},
+                payload={"blocker": blocker, "errors": errors},
+                to_state="BLOCKED",
+            )
+            raise EngineInvocationError("; ".join(errors))
+
+        number = (parent["revision-number"] + 1) if parent else 1
+        contract_id = revision_id or f"contract-{run['run-id']}-r{number}"
+        record: dict[str, Any] = {
+            "contract-revision-id": contract_id,
+            "revision-number": number,
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "skill-id": run["skill-id"],
+            "skill-version": run["skill-version"],
+            "parent-revision-id": parent["contract-revision-id"] if parent else None,
+            "change-reason": reason,
+            "producer": result.provenance,
+            "created-at": utc_now(),
+            "human-input-refs": [
+                {"input-id": item["input-id"], "content-hash": item["content-hash"]}
+                for item in human_inputs
+            ],
+            "payload": result.normalized,
+            "status": "PROPOSED",
+            "mode": "EXPERIMENTAL",
+        }
+        record["contract-hash"] = contract_hash(record)
+        record["record-hash"] = hash_json(record)
+        self.run_store.save_contract(run["run-id"], record)
+        run["contract-revision-id"] = contract_id
+        run["understanding-producer"] = {
+            "adapter-id": self.adapter.adapter_id,
+            "adapter-version": self.adapter.adapter_version,
+            "engine-identity": {
+                "provider": result.provenance.get("provider", "UNKNOWN"),
+                "engine-family": result.provenance.get("engine-family", capability.engine_id),
+                "model-id": result.provenance.get("model-id", "UNKNOWN"),
+                "model-version": result.provenance.get("model-version", "UNKNOWN"),
+                "client-version": result.provenance.get("client-version", capability.client_version),
+            },
+            "context-package-id": context["context-package-id"],
+        }
+        created = self._emit(
+            run,
+            "CONTRACT_REVISION_CREATED",
+            actor={"type": "adapter", "id": self.adapter.adapter_id},
+            payload={
+                "revision-number": number,
+                "contract-hash": record["contract-hash"],
+                "human-input-refs": record["human-input-refs"],
+                "mode": "EXPERIMENTAL",
+            },
+            contract_revision_id=contract_id,
+        )
+        if parent:
+            self._emit(
+                run,
+                "CONTRACT_REVISION_LINKED",
+                actor={"type": "core", "id": "contract-store.experimental.v1"},
+                causation_id=created["event-id"],
+                payload={
+                    "parent-revision-id": parent["contract-revision-id"],
+                    "new-revision-id": contract_id,
+                    "relation": "SUPERSEDING_PROPOSAL",
+                },
+                contract_revision_id=contract_id,
+            )
+        unresolved = blocking_questions(record["payload"])
+        if unresolved:
+            run["next-action"] = "ANSWER_DECISIVE_QUESTIONS"
+            self.run_store.save_projection(run)
+        else:
+            run["next-action"] = "EXPERIMENTAL_CONTRACT_DECISION"
+            self._emit(
+                run,
+                "EXPERIMENTAL.APPROVAL_REQUESTED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={
+                    "subject": contract_id,
+                    "exact-hash": record["contract-hash"],
+                    "formal-gate": "NOT_IMPLEMENTED",
+                    "notice": "Experimental approval — not cryptographically owner-signed",
+                },
+                to_state="AWAITING_OWNER_APPROVAL",
+                contract_revision_id=contract_id,
+            )
+        return record
+
+    def _human_input(
+        self,
+        run: dict[str, Any],
+        *,
+        actor_label: str,
+        content: str,
+        target_revision_id: str,
+        question_id: str | None,
+        causation_id: str,
+    ) -> dict[str, Any]:
+        input_record = {
+            "input-id": new_id("input"),
+            "actor-identity": actor_label,
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "received-at": utc_now(),
+            "source-context-id": "kim-os-launcher.experimental.v0.1",
+            "question-id": question_id,
+            "content": content,
+            "content-hash": hash_text(content),
+            "causation-or-reference-id": causation_id,
+            "used-by-contract-revision-id": target_revision_id,
+            "mode": "EXPERIMENTAL",
+        }
+        self.run_store.save_human_input(run["run-id"], input_record)
+        self._emit(
+            run,
+            "HUMAN_INPUT_RECORDED",
+            actor={"type": "human", "id": actor_label},
+            payload={
+                "input-id": input_record["input-id"],
+                "content-hash": input_record["content-hash"],
+                "used-by-contract-revision-id": target_revision_id,
+            },
+        )
+        return input_record
+
+    def answer_decisive_questions(
+        self, run_id: str, actor_label: str, answers: dict[str, str]
+    ) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "UNDERSTANDING":
+            raise InvalidTransitionError("Decisive input is accepted only in UNDERSTANDING")
+        parent = self.run_store.get_contract(run_id)
+        questions = {item["question_id"] for item in blocking_questions(parent["payload"])}
+        if not questions or questions - set(answers):
+            raise ValueError("Every blocking decisive question needs an explicit answer")
+        target = f"contract-{run_id}-r{parent['revision-number'] + 1}"
+        human_inputs = [
+            self._human_input(
+                run,
+                actor_label=actor_label,
+                content=answer,
+                target_revision_id=target,
+                question_id=question_id,
+                causation_id=parent["contract-revision-id"],
+            )
+            for question_id, answer in answers.items()
+        ]
+        return self._generate_contract(
+            run,
+            parent=parent,
+            human_inputs=human_inputs,
+            reason="Explicit answers to decisive questions",
+            revision_id=target,
+        )
+
+    def _owner_action(
+        self,
+        *,
+        run: dict[str, Any],
+        actor_label: str,
+        action: str,
+        subject: dict[str, Any],
+        exact_revision: str,
+        exact_hash: str,
+        scope: dict[str, Any],
+        provenance: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "action-id": new_id("xoa"),
+            "record-type": "EXPERIMENTAL_OWNER_ACTION",
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "actor-label": actor_label,
+            "action": action,
+            "subject": subject,
+            "exact-revision": exact_revision,
+            "exact-hash": exact_hash,
+            "timestamp": utc_now(),
+            "scope": scope,
+            "provenance": provenance
+            or {
+                "source": "KIM OS Launcher v0.1",
+                "capture": "explicit local UI action",
+            },
+            "mode": "EXPERIMENTAL",
+            "formal-owner-signing": "NOT IMPLEMENTED",
+            "notice": "Experimental approval — not cryptographically owner-signed",
+        }
+        record["record-hash"] = hash_json(record)
+        self.approval_store.append_action(record)
+        self._emit(
+            run,
+            "EXPERIMENTAL.OWNER_ACTION_RECORDED",
+            actor={"type": "human", "id": actor_label},
+            payload={
+                "action-id": record["action-id"],
+                "action": action,
+                "subject": subject,
+                "exact-revision": exact_revision,
+                "exact-hash": exact_hash,
+                "mode": "EXPERIMENTAL",
+                "formal-owner-signing": "NOT IMPLEMENTED",
+            },
+        )
+        return record
+
+    def approve_contract(self, run_id: str, actor_label: str) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "AWAITING_OWNER_APPROVAL":
+            raise InvalidTransitionError("APPROVE requires AWAITING_OWNER_APPROVAL")
+        contract = self.run_store.get_contract(run_id, run["contract-revision-id"])
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="APPROVE",
+            subject={"type": "UNDERSTANDING_CONTRACT", "id": contract["contract-revision-id"]},
+            exact_revision=contract["contract-revision-id"],
+            exact_hash=contract["contract-hash"],
+            scope={"type": "run", "id": run_id, "operation": "project.bootstrap.v1"},
+        )
+        run["approved-contract-revision-id"] = contract["contract-revision-id"]
+        run["experimental-approval-action-id"] = action["action-id"]
+        run["next-action"] = "CONFIRM_WORKSPACE_WRITE"
+        self._emit(
+            run,
+            "EXPERIMENTAL.APPROVAL_ACCEPTED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={
+                "action-id": action["action-id"],
+                "contract-revision-id": contract["contract-revision-id"],
+                "contract-hash": contract["contract-hash"],
+                "formal-gate": "NOT IMPLEMENTED",
+            },
+            to_state="APPROVED",
+        )
+        return action
+
+    def request_change(
+        self, run_id: str, actor_label: str, change_instruction: str
+    ) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] not in {
+            "AWAITING_OWNER_APPROVAL",
+            "APPROVED",
+            "PLANNED",
+            "VERIFICATION_FAILED",
+        }:
+            raise InvalidTransitionError("REQUEST_CHANGE is not valid in the current state")
+        parent = self.run_store.get_contract(run_id, run["contract-revision-id"])
+        target = f"contract-{run_id}-r{parent['revision-number'] + 1}"
+        input_record = self._human_input(
+            run,
+            actor_label=actor_label,
+            content=change_instruction,
+            target_revision_id=target,
+            question_id=None,
+            causation_id=parent["contract-revision-id"],
+        )
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="REQUEST_CHANGE",
+            subject={"type": "UNDERSTANDING_CONTRACT", "id": parent["contract-revision-id"]},
+            exact_revision=parent["contract-revision-id"],
+            exact_hash=parent["contract-hash"],
+            scope={"type": "single_action", "id": parent["contract-revision-id"]},
+            provenance={
+                "source": "KIM OS Launcher v0.1",
+                "change-reason-input-id": input_record["input-id"],
+            },
+        )
+        if run.get("experimental-approval-action-id"):
+            self._emit(
+                run,
+                "EXPERIMENTAL.APPROVAL_INVALIDATED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                causation_id=action["action-id"],
+                payload={"invalidated-action-id": run["experimental-approval-action-id"]},
+            )
+            run["experimental-approval-action-id"] = None
+            run["approved-contract-revision-id"] = None
+        self._emit(
+            run,
+            "CHANGE_REQUESTED",
+            actor={"type": "human", "id": actor_label},
+            causation_id=action["action-id"],
+            payload={
+                "decision-value": "REQUEST_CHANGE",
+                "mode": "EXPERIMENTAL",
+                "subject-contract-revision-id": parent["contract-revision-id"],
+                "subject-contract-hash": parent["contract-hash"],
+                "change-reason-input-id": input_record["input-id"],
+                "requested-new-revision-id": target,
+            },
+            to_state="UNDERSTANDING",
+        )
+        run["next-action"] = "GENERATE_REVISED_CONTRACT"
+        return self._generate_contract(
+            run,
+            parent=parent,
+            human_inputs=[input_record],
+            reason=change_instruction,
+            revision_id=target,
+        )
+
+    def reject_contract(self, run_id: str, actor_label: str) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "AWAITING_OWNER_APPROVAL":
+            raise InvalidTransitionError("REJECT requires AWAITING_OWNER_APPROVAL")
+        contract = self.run_store.get_contract(run_id, run["contract-revision-id"])
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="REJECT",
+            subject={"type": "UNDERSTANDING_CONTRACT", "id": contract["contract-revision-id"]},
+            exact_revision=contract["contract-revision-id"],
+            exact_hash=contract["contract-hash"],
+            scope={"type": "single_action", "id": contract["contract-revision-id"]},
+        )
+        blocker = {
+            "blocker-id": new_id("blocker"),
+            "blocker-reason": "OWNER_REJECTED_REVISION",
+            "blocked-from-state": "AWAITING_OWNER_APPROVAL",
+            "execution-started": False,
+            "verified-checkpoint-id": None,
+            "missing-or-failed-guard": "EXPERIMENTAL_CONTRACT_ACCEPTANCE",
+            "resolution-condition": "Explicit CANCEL or SUPERSEDE only",
+        }
+        run["blocker"] = blocker
+        run["next-action"] = "CANCEL_OR_SUPERSEDE"
+        self._emit(
+            run,
+            "APPROVAL_REJECTED",
+            actor={"type": "human", "id": actor_label},
+            causation_id=action["action-id"],
+            payload={"mode": "EXPERIMENTAL", "formal-approval": False, "action-id": action["action-id"]},
+        )
+        self._emit(
+            run,
+            "RUN_BLOCKED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={"blocker": blocker},
+            to_state="BLOCKED",
+        )
+        return action
+
+    def cancel_run(self, run_id: str, actor_label: str, reason: str = "Owner cancelled") -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] in TERMINAL_STATES:
+            raise InvalidTransitionError("A terminal run cannot be cancelled")
+        contract = None
+        try:
+            contract = self.run_store.get_contract(run_id, run.get("contract-revision-id"))
+        except FileNotFoundError:
+            pass
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="CANCEL",
+            subject={"type": "RUN", "id": run_id},
+            exact_revision=contract["contract-revision-id"] if contract else "NO_CONTRACT",
+            exact_hash=contract["contract-hash"] if contract else hash_json({"run-id": run_id}),
+            scope={"type": "run", "id": run_id},
+            provenance={"source": "KIM OS Launcher v0.1", "reason": reason},
+        )
+        self._emit(
+            run,
+            "RUN_CANCEL_REQUESTED",
+            actor={"type": "human", "id": actor_label},
+            causation_id=action["action-id"],
+            payload={"reason": reason, "mode": "EXPERIMENTAL"},
+        )
+        run["next-action"] = "NONE"
+        run["ended-at"] = utc_now()
+        self._emit(
+            run,
+            "RUN_CANCELLED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={"safe-stop-outcome": "No new execution step will start"},
+            to_state="CANCELLED",
+        )
+        return action
+
+    def confirm_workspace(
+        self, run_id: str, actor_label: str, *, git_init: bool = False
+    ) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "APPROVED":
+            raise InvalidTransitionError("Workspace confirmation requires APPROVED state")
+        target = self.skill.validate_workspace(Path(run["project-workspace"]))
+        contract = self.run_store.get_contract(run_id, run["approved-contract-revision-id"])
+        proposal = {
+            "workspace-root": str(target),
+            "write-set": [f"{ProjectBootstrapSkill.package_name}/"],
+            "git-init": git_init,
+            "git-remote": False,
+            "push": False,
+            "contract-hash": contract["contract-hash"],
+        }
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="CONFIRM_WORKSPACE_WRITE",
+            subject={"type": "WORKSPACE_WRITE_PROPOSAL", "id": str(target)},
+            exact_revision=contract["contract-revision-id"],
+            exact_hash=hash_json(proposal),
+            scope={"type": "single_action", "id": str(target), "write-set": proposal["write-set"]},
+            provenance={"source": "KIM OS Launcher v0.1", "proposal": proposal},
+        )
+        run["workspace-confirmation-action-id"] = action["action-id"]
+        run["git-init-confirmed"] = git_init
+        run["next-action"] = "EXECUTE_BOOTSTRAP"
+        self.run_store.save_projection(run)
+        return action
+
+    def change_workspace_proposal(
+        self, run_id: str, actor_label: str, requested_workspace: str
+    ) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "APPROVED":
+            raise InvalidTransitionError("Workspace proposal change requires APPROVED state")
+        normalized = self.skill.validate_workspace(normalize_path(requested_workspace))
+        contract = self.request_change(
+            run_id,
+            actor_label,
+            f"Change the project workspace proposal to this exact normalized path: {normalized}",
+        )
+        updated = self.run_store.get(run_id)
+        updated["project-workspace"] = str(normalized)
+        updated["project-name"] = normalized.name
+        updated["next-action"] = "EXPERIMENTAL_CONTRACT_DECISION"
+        self.run_store.save_projection(updated)
+        return contract
+
+    def reject_workspace_proposal(self, run_id: str, actor_label: str) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] != "APPROVED":
+            raise InvalidTransitionError("Workspace proposal rejection requires APPROVED state")
+        contract = self.run_store.get_contract(run_id, run["approved-contract-revision-id"])
+        subject_material = {
+            "workspace-root": run["project-workspace"],
+            "contract-hash": contract["contract-hash"],
+        }
+        action = self._owner_action(
+            run=run,
+            actor_label=actor_label,
+            action="REJECT",
+            subject={"type": "WORKSPACE_WRITE_PROPOSAL", "id": run["project-workspace"]},
+            exact_revision=contract["contract-revision-id"],
+            exact_hash=hash_json(subject_material),
+            scope={"type": "single_action", "id": run["project-workspace"]},
+        )
+        blocker = {
+            "blocker-id": new_id("blocker"),
+            "blocker-reason": "WORKSPACE_WRITE_REJECTED",
+            "blocked-from-state": "APPROVED",
+            "execution-started": False,
+            "verified-checkpoint-id": None,
+            "missing-or-failed-guard": "WORKSPACE_WRITE_CONFIRMATION",
+            "resolution-condition": "Explicit CANCEL or SUPERSEDE",
+        }
+        run["blocker"] = blocker
+        run["next-action"] = "CANCEL_OR_SUPERSEDE"
+        self._emit(
+            run,
+            "RUN_BLOCKED",
+            actor={"type": "core", "id": "workspace-guard.experimental.v1"},
+            causation_id=action["action-id"],
+            payload={"blocker": blocker},
+            to_state="BLOCKED",
+        )
+        return action
+
+    def _approval_for_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        action_id = run.get("experimental-approval-action-id")
+        for action in self.approval_store.list_actions(run["run-id"]):
+            if action["action-id"] == action_id and action["action"] == "APPROVE":
+                return action
+        raise InvalidTransitionError("Exact experimental approval action is missing")
+
+    def _manifest_artifacts(self, run: dict[str, Any], manifest: dict[str, Any]) -> list[dict[str, Any]]:
+        workspace = Path(run["project-workspace"])
+        return [
+            {
+                **item,
+                "absolute-path": str((workspace / item["relative-path"]).resolve(strict=False)),
+            }
+            for item in manifest["artifacts"]
+        ]
+
+    def _create_checkpoint(
+        self,
+        run: dict[str, Any],
+        contract: dict[str, Any],
+        artifacts: list[dict[str, Any]],
+        verification_status: str,
+    ) -> dict[str, Any]:
+        checkpoint = self.checkpoints.create_verified(
+            run=run,
+            contract=contract,
+            artifacts=artifacts,
+            verification_status=verification_status,
+        )
+        created = self._emit(
+            run,
+            "CHECKPOINT_CREATED",
+            actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+            payload={"checkpoint-id": checkpoint["checkpoint-id"], "checkpoint-hash": checkpoint["checkpoint-hash"]},
+        )
+        self._emit(
+            run,
+            "CHECKPOINT_VERIFIED",
+            actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+            causation_id=created["event-id"],
+            payload={"checkpoint-id": checkpoint["checkpoint-id"], "integrity": "PASS"},
+        )
+        run["latest-verified-checkpoint-id"] = checkpoint["checkpoint-id"]
+        self.run_store.save_projection(run)
+        return checkpoint
+
+    def execute_confirmed(self, run_id: str, *, allow_owned_resume: bool = False) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] not in {"APPROVED", "PLANNED"}:
+            raise InvalidTransitionError("Execution requires APPROVED or resumed PLANNED state")
+        if not run.get("workspace-confirmation-action-id"):
+            raise InvalidTransitionError("Workspace write is not explicitly confirmed")
+        contract = self.run_store.get_contract(run_id, run["approved-contract-revision-id"])
+        approval = self._approval_for_run(run)
+        if approval["exact-hash"] != contract["contract-hash"]:
+            raise InvalidTransitionError("Experimental approval hash does not match contract")
+        if run["current-state"] == "APPROVED":
+            run["executor"] = {
+                "adapter-id": "core.project-bootstrap.experimental.v1",
+                "adapter-version": "0.1.0",
+                "engine-identity": run["understanding-producer"]["engine-identity"],
+                "content-source-adapter-id": run["understanding-producer"]["adapter-id"],
+            }
+            capability = self.adapter.detect()
+            run["verifier"] = {
+                "adapter-id": self.adapter.adapter_id,
+                "adapter-version": self.adapter.adapter_version,
+                "engine-identity": {
+                    "engine-family": capability.engine_id,
+                    "model-id": "UNKNOWN",
+                    "model-version": "UNKNOWN",
+                    "client-version": capability.client_version,
+                },
+                "verification-context-id": None,
+                "independence-level": "INDEPENDENCE_LEVEL_1",
+            }
+            self._emit(
+                run,
+                "ADAPTER_SELECTED",
+                actor={"type": "core", "id": "engine-registry.experimental.v1"},
+                payload={"selection-role": "EXECUTION", **run["executor"]},
+            )
+            self._emit(
+                run,
+                "VERIFIER_SELECTED",
+                actor={"type": "core", "id": "engine-registry.experimental.v1"},
+                payload={
+                    "selection-role": "VERIFICATION",
+                    **run["verifier"],
+                    "independence-note": "Separate context; Level 2+ is not claimed",
+                },
+            )
+            run["next-action"] = "EXECUTE_BOOTSTRAP"
+            self._emit(
+                run,
+                "RUN_PLANNED",
+                actor={"type": "core", "id": "core.project-bootstrap.experimental.v1"},
+                payload={"workspace-root": run["project-workspace"], "git-init": run.get("git-init-confirmed", False)},
+                to_state="PLANNED",
+            )
+        self._create_checkpoint(run, contract, [], "NOT_STARTED")
+        self._emit(
+            run,
+            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={
+                "experimental-approval-action-id": approval["action-id"],
+                "workspace-confirmation-action-id": run["workspace-confirmation-action-id"],
+                "formal-authority": "NOT_IMPLEMENTED",
+            },
+        )
+        self._emit(
+            run,
+            "EXECUTION_STARTED",
+            actor={"type": "core", "id": "core.project-bootstrap.experimental.v1"},
+            payload={"write-boundary": run["project-workspace"], "mode": "EXPERIMENTAL"},
+            to_state="RUNNING",
+        )
+        try:
+            manifest = self.skill.write_package(
+                run=run,
+                contract=contract,
+                approval=approval,
+                git_init=bool(run.get("git-init-confirmed")),
+                allow_owned_resume=allow_owned_resume,
+            )
+        except (ExistingProjectError, WorkspaceBoundaryError) as exc:
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "WORKSPACE_BOUNDARY_DENIED",
+                "blocked-from-state": "RUNNING",
+                "execution-started": True,
+                "verified-checkpoint-id": run.get("latest-verified-checkpoint-id"),
+                "missing-or-failed-guard": "WORKSPACE_BOUNDARY",
+                "resolution-condition": "Select a new empty workspace in a future linked run",
+            }
+            run["blocker"] = blocker
+            run["next-action"] = "CANCEL_OR_SUPERSEDE"
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "workspace-guard.experimental.v1"},
+                payload={"blocker": blocker, "error": str(exc)},
+                to_state="BLOCKED",
+            )
+            raise
+        artifacts = self._manifest_artifacts(run, manifest)
+        run["artifacts"] = artifacts
+        run["next-action"] = "VERIFY"
+        self._emit(
+            run,
+            "EXECUTION_FINISHED",
+            actor={"type": "core", "id": "core.project-bootstrap.experimental.v1"},
+            payload={"manifest-hash": manifest["manifest-hash"], "artifact-count": len(artifacts)},
+            artifact_refs=[{"id": item["artifact-id"], "hash": item["sha256"]} for item in artifacts],
+        )
+        checkpoint = self._create_checkpoint(run, contract, artifacts, "NOT_STARTED")
+        run["verification-status"] = "RUNNING"
+        self._emit(
+            run,
+            "VERIFICATION_STARTED",
+            actor={"type": "core", "id": "verification-orchestrator.experimental.v1"},
+            payload={"checkpoint-id": checkpoint["checkpoint-id"], "separate-context": True},
+            to_state="VERIFYING",
+        )
+        intent = self.run_store.get_intent(run_id)
+        verification = self.verifier.verify(
+            run=run,
+            intent=intent,
+            contract=contract,
+            manifest=manifest,
+            checkpoint=checkpoint,
+        )
+        run["verification-status"] = verification["result"]
+        run["verifier"] = verification["verifier"]
+        self._emit(
+            run,
+            "VERIFICATION_COMPLETED",
+            actor={"type": "verifier", "id": self.adapter.adapter_id},
+            payload={
+                "result": verification["result"],
+                "criterion-results": verification["criterion-results"],
+                "independence-level": verification["verifier"]["independence-level"],
+            },
+        )
+        receipt = self._issue_receipt(run, contract, checkpoint, verification)
+        if verification["result"] == "PASS":
+            run["next-action"] = "NONE"
+            run["ended-at"] = utc_now()
+            self._emit(
+                run,
+                "RUN_COMPLETED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={"receipt-id": receipt["receipt-id"], "mode": "EXPERIMENTAL"},
+                to_state="COMPLETE",
+            )
+        elif verification["result"] == "FAIL":
+            run["next-action"] = "REVIEW_VERIFICATION_FAILURE"
+            self._emit(
+                run,
+                "VERIFICATION_FAILED",
+                actor={"type": "core", "id": "verification-orchestrator.experimental.v1"},
+                payload={"receipt-id": receipt["receipt-id"], "failure-code": "ACCEPTANCE_NOT_MET"},
+                to_state="VERIFICATION_FAILED",
+            )
+        else:
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "VERIFICATION_INCONCLUSIVE",
+                "blocked-from-state": "VERIFYING",
+                "execution-started": True,
+                "verified-checkpoint-id": checkpoint["checkpoint-id"],
+                "missing-or-failed-guard": "VERIFICATION_EVIDENCE",
+                "resolution-condition": "Provide sufficient immutable verification evidence",
+            }
+            run["blocker"] = blocker
+            run["next-action"] = "RESOLVE_VERIFICATION_EVIDENCE"
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "verification-orchestrator.experimental.v1"},
+                payload={"blocker": blocker, "receipt-id": receipt["receipt-id"]},
+                to_state="BLOCKED",
+            )
+        return {"run": self.run_store.get(run_id), "manifest": manifest, "receipt": receipt}
+
+    def _issue_receipt(
+        self,
+        run: dict[str, Any],
+        contract: dict[str, Any],
+        checkpoint: dict[str, Any],
+        verification: dict[str, Any],
+    ) -> dict[str, Any]:
+        chain = self.ledger.verify(run["run-id"])
+        receipt: dict[str, Any] = {
+            "receipt-id": new_id("rcpt"),
+            "receipt-version": "1.0.0-experimental",
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "skill-id": run["skill-id"],
+            "skill-version": run["skill-version"],
+            "skill-contract-hash": run["skill-contract-hash"],
+            "contract-revision-id": contract["contract-revision-id"],
+            "contract-hash": contract["contract-hash"],
+            "executor": run["executor"],
+            "verifier": verification["verifier"],
+            "verification-result": verification["result"],
+            "criterion-results": verification["criterion-results"],
+            "artifact-hashes": run["artifacts"],
+            "checkpoint-id": checkpoint["checkpoint-id"],
+            "event-sequence": chain.sequence,
+            "event-chain-head": chain.head_hash,
+            "findings": verification["findings"],
+            "start": run["started-at"],
+            "end": utc_now(),
+            "issued-at": utc_now(),
+            "mode": "EXPERIMENTAL",
+            "formal-owner-signing": "NOT IMPLEMENTED",
+            "persistent-governing-memory": "DISABLED",
+            "notice": "Experimental approval — not cryptographically owner-signed",
+        }
+        receipt["integrity-hash"] = hash_json(receipt)
+        self.receipt_store.issue(receipt)
+        self._emit(
+            run,
+            "RECEIPT_ISSUED",
+            actor={"type": "core", "id": "receipt-store.experimental.v1"},
+            payload={
+                "receipt-id": receipt["receipt-id"],
+                "integrity-hash": receipt["integrity-hash"],
+                "verification-result": receipt["verification-result"],
+            },
+        )
+        return receipt
+
+    def pre_execution_unblock(
+        self, run_id: str, *, evidence: dict[str, Any], target_state: str
+    ) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        blocker = run.get("blocker")
+        if run["current-state"] != "BLOCKED" or not blocker:
+            raise InvalidTransitionError("Run is not blocked")
+        if blocker.get("execution-started") or blocker.get("verified-checkpoint-id"):
+            raise InvalidTransitionError("Checkpoint resume is required after execution/checkpoint")
+        if blocker.get("blocker-reason") == "OWNER_REJECTED_REVISION":
+            raise InvalidTransitionError("Rejected revisions can only be cancelled or superseded")
+        safe_targets = {
+            "INTENT_REGISTERED": "UNDERSTANDING",
+            "UNDERSTANDING": "UNDERSTANDING",
+            "AWAITING_OWNER_APPROVAL": "AWAITING_OWNER_APPROVAL",
+            "APPROVED": "APPROVED",
+            "PLANNED": "APPROVED",
+        }
+        expected = safe_targets.get(blocker["blocked-from-state"])
+        if target_state != expected:
+            raise InvalidTransitionError(f"Safe pre-execution target is {expected}")
+        if not evidence:
+            raise ValueError("Immutable resolution evidence is required")
+        self._emit(
+            run,
+            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"blocker-id": blocker["blocker-id"], "evidence-hash": hash_json(evidence)},
+        )
+        run["blocker"] = None
+        run["next-action"] = "CONTINUE_SAFE_PRE_EXECUTION_PATH"
+        self._emit(
+            run,
+            "RUN_UNBLOCKED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"blocker-id": blocker["blocker-id"], "resolution-evidence": evidence},
+            to_state=target_state,
+        )
+        return self.run_store.get(run_id)
+
+    def resume_checkpoint(self, run_id: str) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        if run["current-state"] in TERMINAL_STATES:
+            raise InvalidTransitionError("Terminal runs cannot be resumed")
+        checkpoint_id = run.get("latest-verified-checkpoint-id")
+        if not checkpoint_id:
+            raise CheckpointValidationError("No verified checkpoint exists; conversation history is insufficient")
+        try:
+            checkpoint = self.checkpoints.validate(run_id, checkpoint_id)
+        except CheckpointValidationError as exc:
+            self._emit(
+                run,
+                "CHECKPOINT_REJECTED",
+                actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+                payload={"checkpoint-id": checkpoint_id, "reason": str(exc)},
+            )
+            if run["current-state"] != "BLOCKED":
+                blocker = {
+                    "blocker-id": new_id("blocker"),
+                    "blocker-reason": "CHECKPOINT_INVALID",
+                    "blocked-from-state": run["current-state"],
+                    "execution-started": run["current-state"] in {"RUNNING", "VERIFYING", "VERIFICATION_FAILED"},
+                    "verified-checkpoint-id": checkpoint_id,
+                    "missing-or-failed-guard": "CHECKPOINT_INTEGRITY",
+                    "resolution-condition": "A valid immutable checkpoint is required",
+                }
+                run["blocker"] = blocker
+                run["next-action"] = "CANCEL_OR_SUPERSEDE"
+                self._emit(
+                    run,
+                    "RUN_BLOCKED",
+                    actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+                    payload={"blocker": blocker},
+                    to_state="BLOCKED",
+                )
+            raise
+        if run["current-state"] != "BLOCKED":
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "PROCESS_INTERRUPTED",
+                "blocked-from-state": run["current-state"],
+                "execution-started": run["current-state"] in {"RUNNING", "VERIFYING", "VERIFICATION_FAILED"},
+                "verified-checkpoint-id": checkpoint_id,
+                "missing-or-failed-guard": "PROCESS_CONTINUITY",
+                "resolution-condition": "Verified checkpoint and current boundary validation",
+            }
+            run["blocker"] = blocker
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={"blocker": blocker},
+                to_state="BLOCKED",
+            )
+        elif run.get("blocker", {}).get("blocker-reason") == "OWNER_REJECTED_REVISION":
+            raise InvalidTransitionError("Rejected revisions cannot be resumed")
+        requested = self._emit(
+            run,
+            "RESUME_REQUESTED",
+            actor={"type": "human", "id": "local-resume-request"},
+            payload={"checkpoint-id": checkpoint_id, "free-conversation-history-used": False},
+        )
+        self._emit(
+            run,
+            "CHECKPOINT_VERIFIED",
+            actor={"type": "core", "id": "checkpoint-manager.experimental.v1"},
+            causation_id=requested["event-id"],
+            payload={"checkpoint-id": checkpoint_id, "reverification": "PASS"},
+        )
+        self._emit(
+            run,
+            "EXPERIMENTAL.BOUNDARY_REVALIDATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"contract-hash": checkpoint["contract-hash"], "formal-authority": "NOT_IMPLEMENTED"},
+        )
+        blocker_id = run.get("blocker", {}).get("blocker-id")
+        self._emit(
+            run,
+            "RUN_UNBLOCKED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"blocker-id": blocker_id, "target-state": "PLANNED"},
+        )
+        run["blocker"] = None
+        self._emit(
+            run,
+            "RUN_RESUMED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            payload={"checkpoint-id": checkpoint_id, "to-state": "PLANNED"},
+            to_state="PLANNED",
+        )
+        run["next-action"] = "EXECUTE_BOOTSTRAP"
+        self._emit(
+            run,
+            "RUN_PLANNED",
+            actor={"type": "core", "id": "core.project-bootstrap.experimental.v1"},
+            payload={"resume-checkpoint-id": checkpoint_id},
+        )
+        return self.run_store.get(run_id)
+
+    def active_runs(self) -> list[dict[str, Any]]:
+        return [run for run in self.run_store.list() if run.get("current-state") not in TERMINAL_STATES]
+
+    def pending_decisions(self) -> list[dict[str, Any]]:
+        pending: list[dict[str, Any]] = []
+        for run in self.run_store.list():
+            if run.get("current-state") == "AWAITING_OWNER_APPROVAL":
+                pending.append({"type": "UNDERSTANDING_APPROVAL", "run": run})
+            elif run.get("current-state") == "APPROVED" and not run.get("workspace-confirmation-action-id"):
+                pending.append({"type": "WORKSPACE_WRITE_CONFIRMATION", "run": run})
+        return pending
+
+    def receipts(self) -> list[dict[str, Any]]:
+        return self.receipt_store.list()
