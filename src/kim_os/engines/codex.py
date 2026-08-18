@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,19 +25,32 @@ class CodexAdapter(EngineAdapter):
         paths: RuntimePaths,
         repo_root: Path,
         *,
-        executable: str | None = None,
+        executable: str | Sequence[str] | None = None,
         timeout_seconds: int = 300,
     ) -> None:
         self.paths = paths
         self.repo_root = repo_root.resolve(strict=False)
-        self.executable = executable or shutil.which("codex")
+        resolved = executable or shutil.which("codex")
+        if isinstance(resolved, str):
+            self._command_prefix = (resolved,)
+        else:
+            self._command_prefix = tuple(resolved or ())
+        self.executable = self._command_prefix[0] if self._command_prefix else None
         self.timeout_seconds = timeout_seconds
         self._capability: EngineCapability | None = None
         self._exec_help = ""
 
     @staticmethod
     def _run_probe(command: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(command, text=True, capture_output=True, timeout=15, check=False)
+        return subprocess.run(
+            command,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
 
     def detect(self) -> EngineCapability:
         if self._capability is not None:
@@ -47,10 +61,10 @@ class CodexAdapter(EngineAdapter):
             )
             return self._capability
         try:
-            version_result = self._run_probe([self.executable, "--version"])
-            root_help = self._run_probe([self.executable, "--help"])
-            exec_help = self._run_probe([self.executable, "exec", "--help"])
-        except (OSError, subprocess.SubprocessError) as exc:
+            version_result = self._run_probe([*self._command_prefix, "--version"])
+            root_help = self._run_probe([*self._command_prefix, "--help"])
+            exec_help = self._run_probe([*self._command_prefix, "exec", "--help"])
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             self._capability = EngineCapability(
                 "codex",
                 "Codex",
@@ -121,6 +135,14 @@ class CodexAdapter(EngineAdapter):
                 if isinstance(event.get(key), str):
                     model_version = event[key]
         return model_id, model_version
+
+    @staticmethod
+    def _decode_utf8(value: bytes | str | None) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="strict")
+        return value
 
     def _failure(
         self,
@@ -207,7 +229,7 @@ class CodexAdapter(EngineAdapter):
         result_path = invocation_dir / "last-message.json"
         write_json_immutable(schema_path, output_schema)
 
-        command = [str(self.executable), "exec"]
+        command = [*self._command_prefix, "exec"]
         if self.supports_flag("--ephemeral"):
             command.append("--ephemeral")
         if self.supports_flag("--sandbox") and "read-only" in self._exec_help:
@@ -237,14 +259,28 @@ class CodexAdapter(EngineAdapter):
         try:
             completed = subprocess.run(
                 command,
-                input=prompt,
-                text=True,
+                input=prompt.encode("utf-8", errors="strict"),
                 capture_output=True,
                 timeout=self.timeout_seconds,
                 check=False,
                 cwd=invocation_dir,
             )
+            stdout = self._decode_utf8(completed.stdout)
+            stderr = self._decode_utf8(completed.stderr)
         except subprocess.TimeoutExpired as exc:
+            try:
+                timeout_stdout = self._decode_utf8(exc.stdout)
+                timeout_stderr = self._decode_utf8(exc.stderr)
+            except UnicodeError as encoding_exc:
+                return self._failure(
+                    role=role,
+                    invocation_id=invocation_id,
+                    context_id=context_id,
+                    code="ENGINE_UTF8_TRANSCODE_FAILED",
+                    failure_class="ENGINE",
+                    message=f"Codex adapter UTF-8 transcoding failed: {encoding_exc}",
+                    started_at=started_at,
+                )
             return self._failure(
                 role=role,
                 invocation_id=invocation_id,
@@ -252,8 +288,18 @@ class CodexAdapter(EngineAdapter):
                 code="ENGINE_TIMEOUT",
                 failure_class="TIMEOUT",
                 message=f"Codex invocation exceeded {self.timeout_seconds} seconds",
-                stdout=exc.stdout or "",
-                stderr=exc.stderr or "",
+                stdout=timeout_stdout,
+                stderr=timeout_stderr,
+                started_at=started_at,
+            )
+        except UnicodeError as exc:
+            return self._failure(
+                role=role,
+                invocation_id=invocation_id,
+                context_id=context_id,
+                code="ENGINE_UTF8_TRANSCODE_FAILED",
+                failure_class="ENGINE",
+                message=f"Codex adapter UTF-8 transcoding failed: {exc}",
                 started_at=started_at,
             )
         except OSError as exc:
@@ -271,17 +317,24 @@ class CodexAdapter(EngineAdapter):
         if result_path.exists():
             raw_message = result_path.read_text(encoding="utf-8")
         if not raw_message:
-            raw_message = self._jsonl_final_message(completed.stdout)
+            raw_message = self._jsonl_final_message(stdout)
         if completed.returncode != 0:
+            stdin_utf8_rejected = "input is not valid UTF-8" in stderr
             return self._failure(
                 role=role,
                 invocation_id=invocation_id,
                 context_id=context_id,
-                code="ENGINE_NONZERO_EXIT",
+                code=(
+                    "ENGINE_STDIN_NOT_UTF8" if stdin_utf8_rejected else "ENGINE_NONZERO_EXIT"
+                ),
                 failure_class="ENGINE",
-                message="Codex CLI returned a non-zero exit code",
-                stdout=completed.stdout,
-                stderr=completed.stderr,
+                message=(
+                    "Codex CLI rejected prompt stdin as invalid UTF-8"
+                    if stdin_utf8_rejected
+                    else "Codex CLI returned a non-zero exit code"
+                ),
+                stdout=stdout,
+                stderr=stderr,
                 exit_code=completed.returncode,
                 started_at=started_at,
             )
@@ -295,13 +348,13 @@ class CodexAdapter(EngineAdapter):
                 code="RESULT_NORMALIZATION_FAILED",
                 failure_class="NORMALIZATION",
                 message=str(exc),
-                stdout=completed.stdout,
-                stderr=completed.stderr,
+                stdout=stdout,
+                stderr=stderr,
                 exit_code=completed.returncode,
                 started_at=started_at,
             )
 
-        model_id, model_version = self._runtime_model(completed.stdout)
+        model_id, model_version = self._runtime_model(stdout)
         provenance = {
             "adapter-id": self.adapter_id,
             "adapter-version": self.adapter_version,
@@ -325,8 +378,8 @@ class CodexAdapter(EngineAdapter):
             "intent-id": context_package["intent-id"],
             "role": role,
             "command-shape": [Path(command[0]).name, *command[1:-1], "<STDIN>"],
-            "stdout": completed.stdout,
-            "stderr": completed.stderr,
+            "stdout": stdout,
+            "stderr": stderr,
             "exit-code": completed.returncode,
             "normalized-result": normalized,
             "provenance": provenance,
@@ -338,8 +391,8 @@ class CodexAdapter(EngineAdapter):
             invocation_id,
             context_id,
             normalized,
-            completed.stdout,
-            completed.stderr,
+            stdout,
+            stderr,
             completed.returncode,
             None,
             provenance,

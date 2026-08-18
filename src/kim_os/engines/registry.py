@@ -29,10 +29,16 @@ class EngineRegistry:
         version = "UNKNOWN"
         try:
             result = subprocess.run(
-                [executable, "--version"], text=True, capture_output=True, timeout=10, check=False
+                [executable, "--version"],
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                capture_output=True,
+                timeout=10,
+                check=False,
             )
             version = (result.stdout or result.stderr).strip() or "UNKNOWN"
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             pass
         return EngineCapability(
             engine_id,

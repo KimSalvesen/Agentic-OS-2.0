@@ -45,7 +45,10 @@ class RealCodexSmokeTest(unittest.TestCase):
                     "required": ["status"],
                     "additionalProperties": False,
                 },
-                instruction="Return status OK. Do not call tools.",
+                instruction=(
+                    "Sammanfatta detta på svenska: åäö — förståelse och begränsningar. "
+                    "Returnera endast status OK och anropa inga verktyg."
+                ),
             )
             self.assertTrue(result.ok, result.stderr)
             self.assertEqual({"status": "OK"}, result.normalized)

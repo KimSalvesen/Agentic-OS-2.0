@@ -264,6 +264,29 @@ class KimRuntime:
         }
         self.run_store.save_invocation(run["run-id"], record)
 
+    def _adapter_failure_message(self, run: dict[str, Any], result: Any, *, phase: str) -> str:
+        failure = result.failure or {}
+        code = failure.get("failure-code", "UNKNOWN_ADAPTER_FAILURE")
+        causes = {
+            "ENGINE_STDIN_NOT_UTF8": "Codex kunde inte läsa prompten som UTF-8.",
+            "ENGINE_UTF8_TRANSCODE_FAILED": "UTF-8-konverteringen i Codex-adaptern misslyckades.",
+            "ENGINE_NONZERO_EXIT": "Codex CLI avslutades med ett fel.",
+            "ENGINE_TIMEOUT": "Codex CLI hann inte slutföra anropet inom tidsgränsen.",
+            "ENGINE_LAUNCH_FAILED": "Codex CLI kunde inte startas.",
+            "CAPABILITY_UNSUPPORTED": "Codex-adaptern stöder inte den begärda fasen.",
+            "RESULT_NORMALIZATION_FAILED": "Codex-svaret kunde inte normaliseras till kontraktet.",
+        }
+        cause = causes.get(code, "Adaptern kunde inte slutföra anropet.")
+        return (
+            "Körningen blockerades säkert.\n"
+            f"Run-id: {run['run-id']}\n"
+            f"Fas: {phase}\n"
+            f"Adapter: {self.adapter.adapter_id}\n"
+            f"Orsak: {cause} ({code})\n"
+            "Run-state har sparats som BLOCKED och teknisk stderr finns kvar i invocation-evidence.\n"
+            "Nästa steg: välj 'Visa aktiva körningar', åtgärda orsaken och återuppta först därefter."
+        )
+
     def _generate_contract(
         self,
         run: dict[str, Any],
@@ -321,9 +344,12 @@ class KimRuntime:
         )
         self._save_invocation_summary(run, result)
         if not result.ok or result.normalized is None:
+            failure_code = (result.failure or {}).get(
+                "failure-code", "UNDERSTANDING_ADAPTER_FAILED"
+            )
             blocker = {
                 "blocker-id": new_id("blocker"),
-                "blocker-reason": "ENGINE_UNAVAILABLE",
+                "blocker-reason": failure_code,
                 "blocked-from-state": "UNDERSTANDING",
                 "execution-started": False,
                 "verified-checkpoint-id": None,
@@ -339,7 +365,9 @@ class KimRuntime:
                 payload={"blocker": blocker, "failure": result.failure},
                 to_state="BLOCKED",
             )
-            raise EngineInvocationError(result.stderr or "Understanding adapter failed")
+            raise EngineInvocationError(
+                self._adapter_failure_message(run, result, phase="UNDERSTANDING")
+            )
         errors = validate_understanding(result.normalized)
         if errors:
             blocker = {

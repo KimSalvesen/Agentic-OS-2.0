@@ -263,13 +263,18 @@ class ProjectBootstrapSkill:
         git = shutil.which("git")
         if not git:
             raise RuntimeError("Git init was confirmed, but Git is unavailable")
-        completed = subprocess.run(
-            [git, "-C", str(target), "init"],
-            text=True,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                [git, "-C", str(target), "init"],
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        except UnicodeError as exc:
+            raise RuntimeError("git init returned output that was not valid UTF-8") from exc
         if completed.returncode != 0:
             raise RuntimeError(f"git init failed: {completed.stderr.strip()}")
 

@@ -110,6 +110,80 @@ class RegistryAndUITests(RuntimeTestCase):
         runtime.receipts()
         self.assertEqual(before, ledger_path.read_bytes())
 
+    def test_utf8_is_preserved_in_runtime_records_and_bootstrap_manifest(self):
+        runtime = self.runtime()
+        intent = self.intent("Kim åäö")
+        intent.update(
+            {
+                "project-purpose": "å ä ö Å Ä Ö — förståelse och begränsningar",
+                "constraints": ["Verifiering — klar", "Kim "],
+                "actor-label": "Kim ÅÄÖ",
+            }
+        )
+        contract = runtime.create_project_run(intent)
+        run_id = contract["run-id"]
+        runtime.approve_contract(run_id, "Kim ÅÄÖ")
+        runtime.confirm_workspace(run_id, "Kim ÅÄÖ", git_init=False)
+        runtime.execute_confirmed(run_id)
+
+        text_files = [
+            *runtime.paths.root.rglob("*.json"),
+            *runtime.paths.root.rglob("*.jsonl"),
+            *(self.base / "Kim åäö").rglob("*.json"),
+        ]
+        self.assertTrue(text_files)
+        decoded = [path.read_bytes().decode("utf-8", errors="strict") for path in text_files]
+        combined = "\n".join(decoded)
+        for expected in (
+            "å ä ö Å Ä Ö",
+            "förståelse",
+            "begränsningar",
+            "Verifiering — klar",
+            "Kim ",
+        ):
+            self.assertIn(expected, combined)
+        self.assertNotIn("\\u00e5", combined)
+        self.assertTrue(list((runtime.paths.run(run_id) / "contracts").glob("*.json")))
+        self.assertTrue((runtime.paths.events / f"{run_id}.jsonl").is_file())
+        self.assertTrue(list((runtime.paths.receipts / run_id).glob("*.json")))
+        self.assertTrue(list((runtime.paths.checkpoints / run_id).glob("*.json")))
+        self.assertTrue(
+            ((self.base / "Kim åäö") / "KIM-BOOTSTRAP" / "bootstrap-manifest.json").is_file()
+        )
+
+    def test_adapter_failure_is_saved_blocked_and_reported_without_raw_stderr(self):
+        runtime = self.runtime(adapter=MockAdapter(fail_invocation=True))
+        with self.assertRaises(EngineInvocationError) as raised:
+            runtime.create_project_run(self.intent("failure-project"))
+        run = runtime.run_store.list()[0]
+        run_id = run["run-id"]
+        message = str(raised.exception)
+        self.assertIn(f"Run-id: {run_id}", message)
+        self.assertIn("Fas: UNDERSTANDING", message)
+        self.assertIn("Adapter: adapter.mock.experimental.v1", message)
+        self.assertIn("Run-state har sparats som BLOCKED", message)
+        self.assertIn("Visa aktiva körningar", message)
+        self.assertNotIn("mock failure", message)
+
+        self.assertEqual("BLOCKED", run["current-state"])
+        self.assertEqual("ENGINE_NONZERO_EXIT", run["blocker"]["blocker-reason"])
+        self.assertFalse(run["blocker"]["execution-started"])
+        self.assertEqual([], run["artifacts"])
+        self.assertEqual(run["intent-id"], runtime.run_store.get_intent(run_id)["intent-id"])
+        events = runtime.ledger.read(run_id)
+        self.assertEqual("RUN_BLOCKED", events[-1]["event-type"])
+        self.assertEqual("ENGINE_NONZERO_EXIT", events[-1]["payload"]["failure"]["failure-code"])
+        evidence = list((runtime.paths.run(run_id) / "invocations").glob("*.json"))
+        self.assertEqual(1, len(evidence))
+        self.assertIn("mock failure", evidence[0].read_text(encoding="utf-8", errors="strict"))
+        self.assertEqual(run_id, runtime.active_runs()[0]["run-id"])
+        output: list[str] = []
+        ConsoleUI(runtime, output_fn=output.append).show_active_runs()
+        rendered = "\n".join(output)
+        self.assertIn(run_id, rendered)
+        self.assertIn("BLOCKED", rendered)
+        self.assertIn("RESOLVE_ENGINE_FAILURE", rendered)
+
 
 class ImmutabilityAndDecisionTests(RuntimeTestCase):
     def test_intent_is_immutable(self):
