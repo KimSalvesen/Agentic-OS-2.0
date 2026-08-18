@@ -302,6 +302,13 @@ class ConsoleUI:
     ) -> None:
         while True:
             self.output(self.render_contract(contract))
+            if self.runtime.settings.load().get("autonomous-execution") is True:
+                self.output(
+                    "GODKÄNN OCH KÖR omfattar: bootstrap-paketet och därefter autonom "
+                    "exekvering (plan, bygge, test, repair, oberoende review) i exakt "
+                    "den visade projektroten. Push, deploy, externa konton och "
+                    "CAD/CAM-write förblir spärrade."
+                )
             if allow_back:
                 self.output("[B] Tillbaka")
             choice = self.input("Val: ").strip()
@@ -348,6 +355,51 @@ class ConsoleUI:
                 os.startfile(str(Path(target) / "KIM-BOOTSTRAP"))  # type: ignore[attr-defined]
             except OSError as exc:
                 self.output(f"Kunde inte öppna resultatet automatiskt: {exc}")
+        if (
+            receipt["verification-result"] == "PASS"
+            and self.runtime.settings.load().get("autonomous-execution") is True
+        ):
+            self._autonomous_takeover(run_id)
+
+    def _autonomous_takeover(self, bootstrap_run_id: str) -> None:
+        """KIM OS continues from the approved bootstrap into autonomous execution."""
+
+        from .engines.claude import ClaudeAdapter
+        from .engines.codex import CodexAdapter
+        from .engines.grok import GrokAdapter
+        from .execution import ExecutionRuntime
+
+        adapters = {}
+        for engine_id, factory in (
+            ("claude", ClaudeAdapter),
+            ("codex", CodexAdapter),
+            ("grok", GrokAdapter),
+        ):
+            adapter = factory(self.runtime.paths, self.runtime.repo_root)
+            if adapter.detect().status == "AVAILABLE":
+                adapters[engine_id] = adapter
+        if not adapters:
+            self.output(
+                "Autonom exekvering: ingen riktig engine tillgänglig. "
+                "Bootstrap-paketet är klart; kör exekvering senare."
+            )
+            return
+        execution = ExecutionRuntime(paths=self.runtime.paths, adapters=adapters)
+        execution.progress_observer = lambda update: None
+        self.output("\nKIM OS tar över: planerar och exekverar autonomt …")
+        run = execution.create_execution_run(
+            bootstrap_runtime=self.runtime,
+            bootstrap_run_id=bootstrap_run_id,
+            actor_label=os.environ.get("USERNAME", "local-owner"),
+        )
+        with self._progress("WORKING", run["run-id"]):
+            execution.plan(run["run-id"])
+            outcome = execution.execute(run["run-id"])
+        final = outcome["run"]
+        self.output(f"\nAutonom exekvering: {final['current-state']}")
+        self.output(f"Nästa steg: {final['next-action']}")
+        if final.get("report-path"):
+            self.output(f"Rapport: {final['report-path']}")
 
     def _confirm_and_execute(self, run_id: str, actor: str) -> None:
         run = self.runtime.run_store.get(run_id)

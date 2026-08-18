@@ -15,10 +15,20 @@ DEFAULTS: dict[str, Any] = {
     "default-project-root": str(Path.home() / "Documents"),
     "verbosity": "normal",
     "auto-open-result": False,
+    # Autonomous execution takeover after a PASS bootstrap. Off by default so
+    # tests and mock flows never start real engine processes implicitly; the
+    # owner launcher enables it explicitly.
+    "autonomous-execution": False,
     "mode": "EXPERIMENTAL",
 }
 
-SAFE_KEYS = {"default-engine", "default-project-root", "verbosity", "auto-open-result"}
+SAFE_KEYS = {
+    "default-engine",
+    "default-project-root",
+    "verbosity",
+    "auto-open-result",
+    "autonomous-execution",
+}
 
 
 class SettingsStore:
@@ -47,6 +57,10 @@ class SettingsStore:
             raise ValueError("verbosity must be quiet, normal or verbose")
         if "auto-open-result" in changes and not isinstance(changes["auto-open-result"], bool):
             raise ValueError("auto-open-result must be boolean")
+        if "autonomous-execution" in changes and not isinstance(
+            changes["autonomous-execution"], bool
+        ):
+            raise ValueError("autonomous-execution must be boolean")
         current.update(changes)
         current["mode"] = "EXPERIMENTAL"
         write_json_projection(self.path, current)
