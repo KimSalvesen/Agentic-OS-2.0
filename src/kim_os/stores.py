@@ -8,7 +8,7 @@ from typing import Any
 
 from .errors import MemoryElevationDisabled, RecordIntegrityError
 from .state import RuntimePaths
-from .util import contract_hash, hash_json, read_json, write_json_immutable, write_json_projection
+from .util import contract_hash, hash_json, hash_text, read_json, write_json_immutable, write_json_projection
 
 
 class RunStore(ABC):
@@ -130,11 +130,35 @@ class FileRunStore(RunStore):
             self.paths.run(run_id) / "inputs" / f"{record['input-id']}.json", record
         )
 
+    def get_human_input(self, run_id: str, input_id: str) -> dict[str, Any]:
+        record = read_json(self.paths.run(run_id) / "inputs" / f"{input_id}.json")
+        if record.get("run-id") != run_id or record.get("input-id") != input_id:
+            raise RecordIntegrityError("Human input run/id binding mismatch")
+        if record.get("content-hash") != hash_text(record.get("content", "")):
+            raise RecordIntegrityError("Human input content hash mismatch")
+        return record
+
     def save_invocation(self, run_id: str, record: dict[str, Any]) -> None:
         write_json_immutable(
             self.paths.run(run_id) / "invocations" / f"{record['invocation-id']}.json",
             record,
         )
+
+    def save_execution_envelope(self, run_id: str, record: dict[str, Any]) -> None:
+        write_json_immutable(
+            self.paths.run(run_id) / "execution-envelopes" / f"{record['envelope-id']}.json",
+            record,
+        )
+
+    def get_execution_envelope(self, run_id: str, envelope_id: str) -> dict[str, Any]:
+        record = read_json(
+            self.paths.run(run_id) / "execution-envelopes" / f"{envelope_id}.json"
+        )
+        supplied = record.get("record-hash")
+        material = {key: value for key, value in record.items() if key != "record-hash"}
+        if supplied != hash_json(material):
+            raise RecordIntegrityError("Execution envelope record hash mismatch")
+        return record
 
 
 class FileApprovalStore(ApprovalStore):

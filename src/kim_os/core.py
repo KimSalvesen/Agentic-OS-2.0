@@ -44,6 +44,41 @@ RESUME_PRE_EXECUTION_UNBLOCK = "PRE_EXECUTION_UNBLOCK"
 RESUME_CHECKPOINT = "CHECKPOINT_RESUME"
 RESUME_NOT_RESUMABLE = "NOT_RESUMABLE"
 CONTINUE_CURRENT_STATE = "CONTINUE_CURRENT_STATE"
+STANDARD_EXECUTION_ACTIONS = (
+    "workspace-read",
+    "workspace-write-approved-set",
+    "workspace-create-directory-approved-set",
+    "runtime-owned-artifact-repair",
+    "local-build-test-lint-format-static-analysis",
+    "approved-local-subprocess",
+    "approved-local-project-tool",
+    "git-read",
+    "git-local-commit-if-contracted",
+    "test-fix-test-loop",
+    "selected-engine-adapter-use",
+)
+FORBIDDEN_EXECUTION_ACTIONS = (
+    "write-outside-approved-root",
+    "push",
+    "remote-push",
+    "remote-mutation",
+    "pull-request-or-merge",
+    "deploy-or-release",
+    "deploy",
+    "publication",
+    "external-account",
+    "payment-or-purchase",
+    "unapproved-cloud-service",
+    "credential-or-secret-change",
+    "system-wide-install-or-configuration",
+    "persistent-policy-or-memory-elevation",
+    "fusion-write-or-apply",
+    "nc-transfer",
+    "cnc-control",
+    "machine-movement",
+    "production-start",
+    "irreversible-external-action",
+)
 RUN_ID_PATTERN = re.compile(r"run-[A-Za-z0-9][A-Za-z0-9-]*\Z")
 SAFE_PRE_EXECUTION_TARGETS = {
     "INTENT_REGISTERED": "UNDERSTANDING",
@@ -224,6 +259,7 @@ class KimRuntime:
             "contract-revision-id": None,
             "approved-contract-revision-id": None,
             "experimental-approval-action-id": None,
+            "execution-envelope-id": None,
             "understanding-producer": {
                 "adapter-id": None,
                 "adapter-version": None,
@@ -680,26 +716,16 @@ class KimRuntime:
             raise InvalidTransitionError(
                 "APPROVE_AND_RUN workspace does not match the exact contract revision"
             )
+        envelope_id = new_id("envelope")
         scope = {
             "type": "approved_autonomous_bootstrap_window",
             "id": run_id,
             "operation": "project.bootstrap.v1",
             "approved-workspace-root": normalized_target,
             "write-set": [f"{ProjectBootstrapSkill.package_name}/"],
-            "normal-actions": [
-                "bootstrap-artifact-write",
-                "internal-engine-use",
-                "verification",
-                "checkpoint",
-                "receipt",
-                "normal-tests",
-            ],
-            "denied-actions": [
-                "write-outside-approved-root",
-                "push",
-                "remote-mutation",
-                "deploy",
-            ],
+            "execution-envelope-id": envelope_id,
+            "normal-actions": list(STANDARD_EXECUTION_ACTIONS),
+            "denied-actions": list(FORBIDDEN_EXECUTION_ACTIONS),
             "risk-class": intent["content"].get("risk-level", "STANDARD"),
             "runtime-safety-profile": "EXPERIMENTAL_SAFE_LOCAL_BOOTSTRAP",
         }
@@ -714,10 +740,52 @@ class KimRuntime:
         )
         run["approved-contract-revision-id"] = contract["contract-revision-id"]
         run["experimental-approval-action-id"] = action["action-id"]
+        envelope = {
+            "envelope-id": envelope_id,
+            "envelope-type": "PREAUTHORIZED_EXECUTION_ENVELOPE",
+            "run-id": run_id,
+            "intent-id": run["intent-id"],
+            "contract-revision-id": contract["contract-revision-id"],
+            "contract-hash": contract["contract-hash"],
+            "approved-workspace-root": normalized_target,
+            "write-set": scope["write-set"],
+            "risk-class": scope["risk-class"],
+            "allowed-action-classes": list(STANDARD_EXECUTION_ACTIONS),
+            "forbidden-action-classes": list(FORBIDDEN_EXECUTION_ACTIONS),
+            "owner-approval-action-id": action["action-id"],
+            "execution-lifetime": {
+                "starts-at": "APPROVAL_ACCEPTED",
+                "ends-at": "RUN_TERMINAL_OR_REVOKED",
+            },
+            "os-elevation": {
+                "status": "NOT_REQUIRED_BY_CURRENT_RUNTIME_PLAN",
+                "scope": None,
+            },
+            "status": "ACTIVE",
+            "created-at": utc_now(),
+        }
+        envelope["record-hash"] = hash_json(envelope)
+        self.run_store.save_execution_envelope(run_id, envelope)
+        run["execution-envelope-id"] = envelope_id
+        self.adapter.configure_execution_profile(envelope)
         # The one action binds both the contract and its exact local write boundary.
         run["workspace-confirmation-action-id"] = action["action-id"]
         run["git-init-confirmed"] = git_init
         run["next-action"] = "EXECUTE_BOOTSTRAP"
+        self._emit(
+            run,
+            "PREAUTHORIZED_EXECUTION_ENVELOPE_ACTIVATED",
+            actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+            causation_id=action["action-id"],
+            payload={
+                "execution-envelope-id": envelope_id,
+                "owner-approval-action-id": action["action-id"],
+                "contract-revision-id": contract["contract-revision-id"],
+                "contract-hash": contract["contract-hash"],
+                "approved-workspace-root": normalized_target,
+                "risk-class": scope["risk-class"],
+            },
+        )
         self._emit(
             run,
             "EXPERIMENTAL.APPROVAL_ACCEPTED",
@@ -787,6 +855,17 @@ class KimRuntime:
             run["experimental-approval-action-id"] = None
             run["approved-contract-revision-id"] = None
             run["workspace-confirmation-action-id"] = None
+        if run.get("execution-envelope-id"):
+            self._emit(
+                run,
+                "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                payload={
+                    "execution-envelope-id": run["execution-envelope-id"],
+                    "reason": "CONTRACT_REVISION_REQUESTED",
+                },
+            )
+            run["execution-envelope-id"] = None
         previous_workspace = run["project-workspace"]
         if proposed_workspace is not None:
             run["project-workspace"] = str(proposed_workspace)
@@ -886,6 +965,18 @@ class KimRuntime:
             causation_id=action["action-id"],
             payload={"reason": reason, "mode": "EXPERIMENTAL"},
         )
+        if run.get("execution-envelope-id"):
+            self._emit(
+                run,
+                "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
+                actor={"type": "core", "id": "kim-os.experimental.v0.1"},
+                causation_id=action["action-id"],
+                payload={
+                    "execution-envelope-id": run["execution-envelope-id"],
+                    "reason": "RUN_CANCELLED",
+                },
+            )
+            run["execution-envelope-id"] = None
         run["next-action"] = "NONE"
         run["ended-at"] = utc_now()
         self._emit(
@@ -998,6 +1089,45 @@ class KimRuntime:
                 return action
         raise InvalidTransitionError("Exact experimental approval action is missing")
 
+    def _verified_execution_envelope(
+        self, run: dict[str, Any], contract: dict[str, Any], approval: dict[str, Any]
+    ) -> dict[str, Any]:
+        envelope_id = run.get("execution-envelope-id")
+        if not envelope_id or run["current-state"] in TERMINAL_STATES:
+            raise InvalidTransitionError("No active preauthorized execution envelope")
+        envelope = self.run_store.get_execution_envelope(run["run-id"], envelope_id)
+        expected = {
+            "run-id": run["run-id"],
+            "intent-id": run["intent-id"],
+            "contract-revision-id": contract["contract-revision-id"],
+            "contract-hash": contract["contract-hash"],
+            "approved-workspace-root": run["project-workspace"],
+            "owner-approval-action-id": approval["action-id"],
+            "risk-class": approval.get("scope", {}).get("risk-class"),
+        }
+        if any(envelope.get(key) != value for key, value in expected.items()):
+            raise InvalidTransitionError("Execution envelope binding mismatch")
+        if (
+            envelope.get("envelope-type") != "PREAUTHORIZED_EXECUTION_ENVELOPE"
+            or envelope.get("status") != "ACTIVE"
+            or envelope.get("allowed-action-classes") != list(STANDARD_EXECUTION_ACTIONS)
+            or envelope.get("forbidden-action-classes") != list(FORBIDDEN_EXECUTION_ACTIONS)
+            or envelope.get("write-set") != [f"{ProjectBootstrapSkill.package_name}/"]
+        ):
+            raise InvalidTransitionError("Execution envelope scope is not canonical")
+        return envelope
+
+    def authorize_execution_action(self, run_id: str, action_class: str) -> dict[str, Any]:
+        run = self.run_store.get(run_id)
+        contract = self.run_store.get_contract(run_id, run.get("approved-contract-revision-id"))
+        approval = self._approval_for_run(run)
+        envelope = self._verified_execution_envelope(run, contract, approval)
+        if action_class in envelope["forbidden-action-classes"]:
+            return {"decision": "DENY", "reason": "SEPARATE_OWNER_GATE_REQUIRED", "envelope": envelope}
+        if action_class not in envelope["allowed-action-classes"]:
+            return {"decision": "DENY", "reason": "OUTSIDE_APPROVED_ENVELOPE", "envelope": envelope}
+        return {"decision": "ALLOW", "reason": "PREAUTHORIZED_EXECUTION_ENVELOPE", "envelope": envelope}
+
     def _manifest_artifacts(self, run: dict[str, Any], manifest: dict[str, Any]) -> list[dict[str, Any]]:
         workspace = Path(run["project-workspace"])
         return [
@@ -1057,6 +1187,8 @@ class KimRuntime:
                 raise InvalidTransitionError("APPROVE_AND_RUN write scope is not the canonical bootstrap set")
             if run.get("workspace-confirmation-action-id") != approval["action-id"]:
                 raise InvalidTransitionError("Single-gate workspace binding is inconsistent")
+            envelope = self._verified_execution_envelope(run, contract, approval)
+            self.adapter.configure_execution_profile(envelope)
         if run["current-state"] == "APPROVED":
             run["executor"] = {
                 "adapter-id": "core.project-bootstrap.experimental.v1",
@@ -1370,6 +1502,55 @@ class KimRuntime:
             )
         return contract
 
+    def _verified_pending_contract_revision(
+        self, run: dict[str, Any], events: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        """Recover the immutable inputs for a pending owner-requested revision."""
+
+        parent = self._verified_current_contract(run, events)
+        requests = [event for event in events if event.get("event-type") == "CHANGE_REQUESTED"]
+        if not requests:
+            raise InvalidTransitionError("Pending contract revision has no recorded change request")
+        request = requests[-1]
+        payload = request.get("payload", {})
+        target = payload.get("requested-new-revision-id")
+        input_id = payload.get("change-reason-input-id")
+        if (
+            payload.get("subject-contract-revision-id") != parent["contract-revision-id"]
+            or payload.get("subject-contract-hash") != parent["contract-hash"]
+            or not target
+            or not input_id
+        ):
+            raise InvalidTransitionError("Pending change request is not bound to the current contract")
+        expected_target = f"contract-{run['run-id']}-r{parent['revision-number'] + 1}"
+        if target != expected_target:
+            raise InvalidTransitionError("Pending change request has an inconsistent target revision")
+        created = [
+            event
+            for event in events
+            if event.get("event-type") == "CONTRACT_REVISION_CREATED"
+            and event.get("contract-revision-id") == target
+        ]
+        if created:
+            raise InvalidTransitionError("Pending target revision already has creation evidence")
+        input_record = self.run_store.get_human_input(run["run-id"], input_id)
+        input_events = [
+            event
+            for event in events
+            if event.get("event-type") == "HUMAN_INPUT_RECORDED"
+            and event.get("payload", {}).get("input-id") == input_id
+            and event.get("payload", {}).get("content-hash") == input_record.get("content-hash")
+            and event.get("payload", {}).get("used-by-contract-revision-id") == target
+        ]
+        if (
+            len(input_events) != 1
+            or input_record.get("intent-id") != run["intent-id"]
+            or input_record.get("used-by-contract-revision-id") != target
+            or input_record.get("causation-or-reference-id") != parent["contract-revision-id"]
+        ):
+            raise InvalidTransitionError("Pending change input has inconsistent immutable evidence")
+        return parent, input_record, target
+
     def classify_dispatch(self, run_id: str) -> dict[str, Any]:
         """Classify live continuation independently from recovery resume semantics."""
 
@@ -1394,6 +1575,14 @@ class KimRuntime:
                 "previous-state": state,
                 "next-action": next_action,
                 "reason": "Live understanding requires a defined owner-facing continuation",
+            }
+        if state == "UNDERSTANDING" and next_action == "GENERATE_REVISED_CONTRACT":
+            self._verified_pending_contract_revision(run, events)
+            return {
+                "dispatch-type": CONTINUE_CURRENT_STATE,
+                "previous-state": state,
+                "next-action": next_action,
+                "reason": "The recorded owner change request has pending system work",
             }
         if state == "AWAITING_OWNER_APPROVAL" and next_action == "EXPERIMENTAL_CONTRACT_DECISION":
             self._verified_current_contract(run, events)
@@ -1433,6 +1622,22 @@ class KimRuntime:
             else None
         )
         if run["current-state"] == "UNDERSTANDING":
+            if run.get("next-action") == "GENERATE_REVISED_CONTRACT":
+                parent, input_record, target = self._verified_pending_contract_revision(run, events)
+                contract = self._generate_contract(
+                    run,
+                    parent=parent,
+                    human_inputs=[input_record],
+                    reason=input_record["content"],
+                    revision_id=target,
+                )
+                run = self.run_store.get(run_id)
+                return {
+                    **classification,
+                    "run": run,
+                    "contract": contract,
+                    "requires-human-input": bool(blocking_questions(contract["payload"])),
+                }
             if contract is None:
                 self._emit(
                     run,
@@ -1701,7 +1906,7 @@ class KimRuntime:
             raise InvalidTransitionError(
                 f"PRE_EXECUTION_UNBLOCK refused: classified as {classification['resume-type']}"
             )
-        run, intent, _ = self._verified_resume_records(run_id)
+        run, intent, events = self._verified_resume_records(run_id)
         blocker = classification["blocker"]
         if blocker["missing-or-failed-guard"] not in ENGINE_RESOLUTION_GUARDS:
             raise InvalidTransitionError(
@@ -1710,6 +1915,25 @@ class KimRuntime:
         evidence = self._revalidate_runtime_binding(
             run=run, intent=intent, required_role="UNDERSTANDING"
         )
+        pending_revision = None
+        if blocker["blocked-from-state"] == "UNDERSTANDING" and run.get("contract-revision-id"):
+            latest_request = next(
+                (
+                    event
+                    for event in reversed(events)
+                    if event.get("event-type") == "CHANGE_REQUESTED"
+                ),
+                None,
+            )
+            if latest_request is not None:
+                target = latest_request.get("payload", {}).get("requested-new-revision-id")
+                target_created = any(
+                    event.get("event-type") == "CONTRACT_REVISION_CREATED"
+                    and event.get("contract-revision-id") == target
+                    for event in events
+                )
+                if not target_created:
+                    pending_revision = self._verified_pending_contract_revision(run, events)
         evidence.update(
             {
                 "blocker-id": blocker["blocker-id"],
@@ -1737,7 +1961,9 @@ class KimRuntime:
             "APPROVED": "CONFIRM_WORKSPACE_WRITE",
         }
         run["blocker"] = None
-        run["next-action"] = next_actions[target_state]
+        run["next-action"] = (
+            "GENERATE_REVISED_CONTRACT" if pending_revision else next_actions[target_state]
+        )
         self._emit(
             run,
             "RUN_UNBLOCKED",
@@ -1766,14 +1992,21 @@ class KimRuntime:
                     "separate-invocation": True,
                 },
             )
-            parent = None
-            if run.get("contract-revision-id"):
+            parent = pending_revision[0] if pending_revision else None
+            human_inputs = [pending_revision[1]] if pending_revision else []
+            revision_id = pending_revision[2] if pending_revision else None
+            if parent is None and run.get("contract-revision-id"):
                 parent = self.run_store.get_contract(run_id, run["contract-revision-id"])
             contract = self._generate_contract(
                 run,
                 parent=parent,
-                human_inputs=[],
-                reason=f"Pre-execution unblock of {blocker['blocker-id']}",
+                human_inputs=human_inputs,
+                reason=(
+                    human_inputs[0]["content"]
+                    if human_inputs
+                    else f"Pre-execution unblock of {blocker['blocker-id']}"
+                ),
+                revision_id=revision_id,
             )
         return {
             **classification,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +49,26 @@ class EngineResult:
 class EngineAdapter(ABC):
     adapter_id: str
     adapter_version: str
+
+    def configure_execution_profile(self, envelope: dict[str, Any]) -> None:
+        """Accept only the runtime-issued profile; adapters cannot add authority."""
+
+        self._execution_profile = {
+            "authority": "KIM_OS",
+            "execution-envelope-id": envelope["envelope-id"],
+            "run-id": envelope["run-id"],
+            "contract-revision-id": envelope["contract-revision-id"],
+            "contract-hash": envelope["contract-hash"],
+            "approved-workspace-root": envelope["approved-workspace-root"],
+            "allowed-action-classes": deepcopy(envelope["allowed-action-classes"]),
+            "forbidden-action-classes": deepcopy(envelope["forbidden-action-classes"]),
+            "engine-may-broaden-authority": False,
+            "engine-approval-policy": "NO_SECOND_OWNER_LOOP_WITHIN_ENVELOPE",
+        }
+
+    def execution_profile(self) -> dict[str, Any] | None:
+        profile = getattr(self, "_execution_profile", None)
+        return deepcopy(profile) if profile else None
 
     @abstractmethod
     def detect(self) -> EngineCapability: ...

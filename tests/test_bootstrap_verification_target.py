@@ -224,6 +224,7 @@ class BootstrapVerificationTargetTests(unittest.TestCase):
         ledger_prefix = ledger_path.read_bytes()
         artifact_bytes = {path.name: path.read_bytes() for path in package.iterdir()}
         approval_count = len(runtime.approval_store.list_actions(run_id))
+        envelope_id = runtime.run_store.get(run_id)["execution-envelope-id"]
         old_checkpoints = {
             path.name: path.read_bytes()
             for path in (runtime.paths.checkpoints / run_id).iterdir()
@@ -238,6 +239,7 @@ class BootstrapVerificationTargetTests(unittest.TestCase):
         self.assertEqual("PASS", second["receipt"]["bootstrap-result"])
         self.assertEqual(PROJECT_ACCEPTANCE_STATUS, second["receipt"]["project-acceptance-criteria-status"])
         self.assertEqual(approval_count, len(runtime.approval_store.list_actions(run_id)))
+        self.assertEqual(envelope_id, runtime.run_store.get(run_id)["execution-envelope-id"])
         self.assertEqual(intent_before, intent_path.read_bytes())
         self.assertEqual(contract_before, contract_path.read_bytes())
         self.assertTrue(ledger_path.read_bytes().startswith(ledger_prefix))

@@ -204,6 +204,32 @@ class ResumeDispatchTests(unittest.TestCase):
         self.assertEqual(before_ledger, (runtime.paths.events / f"{run_id}.jsonl").read_bytes())
         self.assertEqual([], runtime.run_store.list_contracts(run_id))
 
+    def test_revision_adapter_failure_unblock_reuses_recorded_change(self):
+        adapter = ToggleCapabilityAdapter()
+        runtime = self.runtime(adapter)
+        r1 = runtime.create_project_run(self.intent("revision-unblock"))
+        run_id = r1["run-id"]
+        change = "Skjut upp owner-beslutet men behåll övrig omfattning."
+        adapter.fail_invocation = True
+        with self.assertRaises(EngineInvocationError):
+            runtime.request_change(run_id, "fixture-owner", change)
+        before_events = runtime.ledger.read(run_id)
+        before_approvals = runtime.approval_store.list_actions(run_id)
+
+        adapter.fail_invocation = False
+        outcome = runtime.resume_run(run_id)
+
+        r2 = outcome["contract"]
+        after_events = runtime.ledger.read(run_id)
+        self.assertEqual(before_events, after_events[: len(before_events)])
+        self.assertEqual(change, r2["change-reason"])
+        self.assertEqual(1, len(r2["human-input-refs"]))
+        self.assertEqual(2, len(runtime.run_store.list_contracts(run_id)))
+        self.assertEqual(before_approvals, runtime.approval_store.list_actions(run_id))
+        self.assertEqual(1, sum(e["event-type"] == "HUMAN_INPUT_RECORDED" for e in after_events))
+        self.assertEqual(1, sum(e["event-type"] == "CHANGE_REQUESTED" for e in after_events))
+        self.assertEqual("AWAITING_OWNER_APPROVAL", outcome["run"]["current-state"])
+
     def test_post_execution_blocked_without_checkpoint_is_refused(self):
         runtime = self.runtime(VerificationInterruptAdapter())
         run_id = self.approved_run(runtime, "post-exec-no-checkpoint")

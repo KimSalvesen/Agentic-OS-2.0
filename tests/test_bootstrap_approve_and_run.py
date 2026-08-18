@@ -134,6 +134,24 @@ class InterruptOnceUnderstandingAdapter(MockAdapter):
         )
 
 
+class InterruptRevisedUnderstandingAdapter(MockAdapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.understanding_invocations = 0
+
+    def invoke(self, *, role, context_package, output_schema, instruction):
+        if role == "UNDERSTANDING":
+            self.understanding_invocations += 1
+            if self.understanding_invocations == 2:
+                raise KeyboardInterrupt
+        return super().invoke(
+            role=role,
+            context_package=context_package,
+            output_schema=output_schema,
+            instruction=instruction,
+        )
+
+
 class BootstrapApproveAndRunTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -244,6 +262,60 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
         self.assertTrue(list((runtime.paths.run(run_id) / "inputs").glob("*.json")))
         self.assertIn("HUMAN_INPUT_RECORDED", [e["event-type"] for e in runtime.ledger.read(run_id)])
 
+    def test_pending_change_revision_resumes_from_recorded_input_idempotently(self):
+        adapter = InterruptRevisedUnderstandingAdapter()
+        runtime = self.runtime(adapter)
+        r1 = runtime.create_project_run(self.intent("resume-change"))
+        run_id = r1["run-id"]
+        r1_path = runtime.paths.run(run_id) / "contracts" / "revision-0001.json"
+        r1_before = r1_path.read_bytes()
+        change = "Behåll målet men skjut upp toleransbeslutet till den slutliga bedömningen."
+
+        with self.assertRaises(KeyboardInterrupt):
+            runtime.request_change(run_id, "test-owner", change)
+
+        interrupted_events = runtime.ledger.read(run_id)
+        interrupted_prefix = (runtime.paths.events / f"{run_id}.jsonl").read_bytes()
+        interrupted_types = [event["event-type"] for event in interrupted_events]
+        approvals_before = runtime.approval_store.list_actions(run_id)
+        self.assertEqual("ADAPTER_SELECTED", interrupted_events[-1]["event-type"])
+        self.assertEqual("GENERATE_REVISED_CONTRACT", runtime.run_store.get(run_id)["next-action"])
+        self.assertEqual(
+            CONTINUE_CURRENT_STATE,
+            runtime.classify_dispatch(run_id)["dispatch-type"],
+        )
+
+        outcome = runtime.continue_current_state(run_id)
+        r2 = outcome["contract"]
+        events_after = runtime.ledger.read(run_id)
+        self.assertEqual(interrupted_events, events_after[: len(interrupted_events)])
+        self.assertTrue(
+            (runtime.paths.events / f"{run_id}.jsonl").read_bytes().startswith(interrupted_prefix)
+        )
+        self.assertEqual(r1_before, r1_path.read_bytes())
+        self.assertEqual(2, r2["revision-number"])
+        self.assertEqual(r1["contract-revision-id"], r2["parent-revision-id"])
+        self.assertEqual(change, r2["change-reason"])
+        self.assertEqual(1, len(r2["human-input-refs"]))
+        self.assertEqual(2, len(runtime.run_store.list_contracts(run_id)))
+        self.assertEqual(
+            interrupted_types.count("HUMAN_INPUT_RECORDED"),
+            [event["event-type"] for event in events_after].count("HUMAN_INPUT_RECORDED"),
+        )
+        self.assertEqual(
+            interrupted_types.count("CHANGE_REQUESTED"),
+            [event["event-type"] for event in events_after].count("CHANGE_REQUESTED"),
+        )
+        self.assertEqual(approvals_before, runtime.approval_store.list_actions(run_id))
+        self.assertEqual("AWAITING_OWNER_APPROVAL", outcome["run"]["current-state"])
+        self.assertEqual("EXPERIMENTAL_CONTRACT_DECISION", outcome["run"]["next-action"])
+
+        repeated = runtime.continue_current_state(run_id)
+        self.assertEqual(r2["contract-revision-id"], repeated["contract"]["contract-revision-id"])
+        self.assertEqual(2, len(runtime.run_store.list_contracts(run_id)))
+        self.assertEqual(events_after, runtime.ledger.read(run_id))
+        self.assertEqual(3, adapter.understanding_invocations)
+
     def test_changed_workspace_is_bound_only_through_a_new_revision(self):
         runtime = self.runtime()
         r1 = runtime.create_project_run(self.intent("old-root"))
@@ -299,9 +371,76 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
             action["scope"]["runtime-safety-profile"],
         )
         self.assertIn("push", action["scope"]["denied-actions"])
+        envelope_id = runtime.run_store.get(run_id)["execution-envelope-id"]
+        envelope = runtime.run_store.get_execution_envelope(run_id, envelope_id)
+        self.assertEqual("PREAUTHORIZED_EXECUTION_ENVELOPE", envelope["envelope-type"])
+        self.assertEqual(run_id, envelope["run-id"])
+        self.assertEqual(contract["contract-revision-id"], envelope["contract-revision-id"])
+        self.assertEqual(contract["contract-hash"], envelope["contract-hash"])
+        self.assertEqual(str(self.base / "single-gate"), envelope["approved-workspace-root"])
+        self.assertEqual(action["action-id"], envelope["owner-approval-action-id"])
+        profile = runtime.adapter.execution_profile()
+        self.assertFalse(profile["engine-may-broaden-authority"])
+        self.assertEqual(envelope_id, profile["execution-envelope-id"])
+        profile["allowed-action-classes"].append("remote-push")
+        self.assertNotIn("remote-push", runtime.adapter.execution_profile()["allowed-action-classes"])
         self.assertEqual(1, len(calls))
         self.assertEqual("COMPLETE", runtime.run_store.get(run_id)["current-state"])
         self.assertTrue((self.base / "single-gate" / "KIM-BOOTSTRAP").is_dir())
+
+    def test_execution_envelope_preauthorizes_normal_local_loops_without_new_owner_action(self):
+        runtime = self.runtime()
+        contract = runtime.create_project_run(self.intent("envelope-local"))
+        run_id = contract["run-id"]
+        runtime.approve_and_run(run_id, "test-owner")
+        before = runtime.approval_store.list_actions(run_id)
+        for action_class in (
+            "workspace-write-approved-set",
+            "approved-local-subprocess",
+            "local-build-test-lint-format-static-analysis",
+            "runtime-owned-artifact-repair",
+            "test-fix-test-loop",
+        ):
+            self.assertEqual(
+                "ALLOW",
+                runtime.authorize_execution_action(run_id, action_class)["decision"],
+            )
+        self.assertEqual(before, runtime.approval_store.list_actions(run_id))
+
+    def test_execution_envelope_denies_scope_expansion_and_is_revoked_on_change(self):
+        runtime = self.runtime()
+        contract = runtime.create_project_run(self.intent("envelope-deny"))
+        run_id = contract["run-id"]
+        runtime.approve_and_run(run_id, "test-owner")
+        for action_class in (
+            "remote-push",
+            "fusion-write-or-apply",
+            "machine-movement",
+            "unknown-expanded-capability",
+        ):
+            self.assertEqual(
+                "DENY",
+                runtime.authorize_execution_action(run_id, action_class)["decision"],
+            )
+
+        runtime.request_change(run_id, "test-owner", "Flytta projektroten i nästa revision")
+        changed = runtime.run_store.get(run_id)
+        self.assertIsNone(changed["execution-envelope-id"])
+        with self.assertRaises(InvalidTransitionError):
+            runtime.authorize_execution_action(run_id, "workspace-read")
+        self.assertIn(
+            "PREAUTHORIZED_EXECUTION_ENVELOPE_REVOKED",
+            [event["event-type"] for event in runtime.ledger.read(run_id)],
+        )
+
+    def test_cancelled_run_cannot_reuse_execution_envelope(self):
+        runtime = self.runtime()
+        contract = runtime.create_project_run(self.intent("envelope-cancel"))
+        run_id = contract["run-id"]
+        runtime.approve_and_run(run_id, "test-owner")
+        runtime.cancel_run(run_id, "test-owner")
+        with self.assertRaises(InvalidTransitionError):
+            runtime.authorize_execution_action(run_id, "workspace-read")
 
     def test_pending_approvals_exclude_understanding_next_action(self):
         runtime, run_id, _ = self.legacy_understanding()
