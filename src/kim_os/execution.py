@@ -944,6 +944,13 @@ class ExecutionRuntime:
             for item in contract["payload"]["acceptance_criteria"]
             if item.get("severity") == "MANDATORY"
         ]
+        # Cancelled packages were superseded by a replan; only active packages
+        # carry coverage and verification obligations.
+        work_packages = [
+            record
+            for record in work_packages
+            if states.get(record["wp-id"], {}).get("state") != "CANCELLED"
+        ]
         covered = {
             criterion["criterion-id"]
             for record in work_packages
@@ -1154,6 +1161,31 @@ class ExecutionRuntime:
         run["report-path"] = str(report_path)
         self.run_store.save_projection(run)
         return report
+
+    def reverify_after_defect(self, run_id: str, reason: str) -> dict[str, Any]:
+        """Re-run whole-run verification after a corrected runtime defect.
+
+        The frozen criteria and the completed work are untouched; only the
+        verification computation re-runs, through the normal PLANNED->RUNNING->
+        VERIFYING path, and a new receipt is appended. The defect and reason
+        are evented for audit.
+        """
+
+        run = self._get_run(run_id)
+        if run["current-state"] != "AWAITING_OWNER_RESULT_TEST":
+            raise InvalidTransitionError(
+                "Reverification is only defined for AWAITING_OWNER_RESULT_TEST"
+            )
+        self._emit(
+            run,
+            "EXPERIMENTAL.REVERIFICATION_REQUIRED",
+            actor={"type": "core", "id": "project-execute.experimental.v1"},
+            payload={"reason": reason},
+            to_state="PLANNED",
+        )
+        run["next-action"] = "EXECUTE"
+        self.run_store.save_projection(run)
+        return self.execute(run_id)
 
     # ------------------------------------------------------- owner decisions
 

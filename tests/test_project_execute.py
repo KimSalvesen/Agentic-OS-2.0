@@ -508,6 +508,7 @@ class BlockedStopAndResumeTests(ExecutionRuntimeTestBase):
         self.assertEqual(2, new_records[0]["wp-number"])
         outcome = execution.execute(run["run-id"])
         self.assertEqual("AWAITING_OWNER_RESULT_TEST", outcome["run"]["current-state"])
+        self.assertEqual("PASS", outcome["verification"]["result"])
         states = outcome["run"]["work-packages"]
         self.assertEqual("CANCELLED", states["wp-" + run["run-id"] + "-001"]["state"])
         self.assertEqual("VERIFIED", states[new_records[0]["wp-id"]]["state"])
