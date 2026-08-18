@@ -79,7 +79,12 @@ class CodexAdapter(EngineAdapter):
         version = (version_result.stdout or version_result.stderr).strip() or "UNKNOWN"
         self._exec_help = f"{exec_help.stdout}\n{exec_help.stderr}"
         has_exec = root_help.returncode == 0 and "exec" in root_help.stdout and exec_help.returncode == 0
-        roles = ("UNDERSTANDING", "VERIFICATION") if has_exec else ()
+        has_workspace_write = has_exec and "workspace-write" in self._exec_help
+        roles: tuple[str, ...] = ()
+        if has_exec:
+            roles = ("UNDERSTANDING", "VERIFICATION")
+            if has_workspace_write:
+                roles = (*roles, "EXECUTION")
         self._capability = EngineCapability(
             "codex",
             "Codex",
@@ -229,11 +234,32 @@ class CodexAdapter(EngineAdapter):
         result_path = invocation_dir / "last-message.json"
         write_json_immutable(schema_path, output_schema)
 
+        # EXECUTION writes inside the approved workspace; every other role is
+        # read-only and confined to the invocation directory.
+        execution_role = role == "EXECUTION"
+        working_dir = invocation_dir
+        if execution_role:
+            workspace = context_package.get("workspace-root")
+            if not workspace:
+                return self._failure(
+                    role=role,
+                    invocation_id=invocation_id,
+                    context_id=context_id,
+                    code="EXECUTION_WORKSPACE_MISSING",
+                    failure_class="INPUT",
+                    message="EXECUTION invocation requires workspace-root in the context package",
+                    started_at=started_at,
+                )
+            working_dir = Path(workspace)
+
         command = [*self._command_prefix, "exec"]
-        if self.supports_flag("--ephemeral"):
+        if not execution_role and self.supports_flag("--ephemeral"):
             command.append("--ephemeral")
-        if self.supports_flag("--sandbox") and "read-only" in self._exec_help:
-            command.extend(["--sandbox", "read-only"])
+        if self.supports_flag("--sandbox"):
+            if execution_role and "workspace-write" in self._exec_help:
+                command.extend(["--sandbox", "workspace-write"])
+            elif not execution_role and "read-only" in self._exec_help:
+                command.extend(["--sandbox", "read-only"])
         if self.supports_flag("--color"):
             command.extend(["--color", "never"])
         if self.supports_flag("--json"):
@@ -245,13 +271,24 @@ class CodexAdapter(EngineAdapter):
         if self.supports_flag("--skip-git-repo-check"):
             command.append("--skip-git-repo-check")
         if self.supports_flag("--cd") or self.supports_flag("-C"):
-            command.extend(["--cd", str(invocation_dir)])
+            command.extend(["--cd", str(working_dir)])
         command.append("-")
 
+        if execution_role:
+            prompt_boundary = (
+                "Perform the work package inside the approved workspace only. "
+                "Write only within the allowed-paths listed in the context package; "
+                "never touch forbidden paths, remote systems, credentials or authority "
+                "records, and finish by returning only data matching the supplied JSON schema."
+            )
+        else:
+            prompt_boundary = (
+                "Return only data matching the supplied JSON schema. Do not use tools, "
+                "modify files, access the network, or infer authority."
+            )
         prompt = (
             f"{instruction}\n\n"
-            "Return only data matching the supplied JSON schema. Do not use tools, modify files, "
-            "access the network, or infer authority. The following JSON object is the complete "
+            f"{prompt_boundary} The following JSON object is the complete "
             "canonical context package for this invocation; there is no conversational history:\n"
             + json.dumps(context_package, ensure_ascii=False, indent=2, sort_keys=True)
         )
@@ -263,7 +300,7 @@ class CodexAdapter(EngineAdapter):
                 capture_output=True,
                 timeout=self.timeout_seconds,
                 check=False,
-                cwd=invocation_dir,
+                cwd=working_dir,
             )
             stdout = self._decode_utf8(completed.stdout)
             stderr = self._decode_utf8(completed.stderr)
