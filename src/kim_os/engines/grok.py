@@ -328,6 +328,12 @@ class GrokAdapter(EngineAdapter):
             )
         try:
             normalized = extract_json_object(stdout)
+            # Grok's headless JSON envelope wraps the schema-constrained result
+            # in `structuredOutput`; the schema payload is the canonical result.
+            if isinstance(normalized, dict) and isinstance(
+                normalized.get("structuredOutput"), dict
+            ):
+                normalized = normalized["structuredOutput"]
         except (ValueError, json.JSONDecodeError) as exc:
             return self._failure(
                 role=role,

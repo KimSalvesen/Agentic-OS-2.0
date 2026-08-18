@@ -27,11 +27,46 @@ from kim_os.engines.codex import CodexAdapter  # noqa: E402
 from kim_os.engines.grok import GrokAdapter  # noqa: E402
 from kim_os.engines.mock import MockAdapter  # noqa: E402
 from kim_os.execution import ExecutionRuntime  # noqa: E402
+from kim_os.util import new_id  # noqa: E402
+
+# Execution-relevant deterministic plan: the mock bootstrap contract's own
+# acceptance criteria concern the bootstrap package (which execution may not
+# touch), so the qualification supplies criteria the executor can actually
+# satisfy and the reviewer can actually falsify.
+QUALIFICATION_PLAN = {
+    "work_packages": [
+        {
+            "goal": (
+                "Skapa exakt två filer i projektroten: HELLO.md med första raden "
+                "'# KIM OS real engine qualification' och en rad med dagens datum "
+                "i ISO-format (YYYY-MM-DD), samt check_hello.py som avslutar med "
+                "exit-kod 0 om HELLO.md uppfyller kraven och annars 1."
+            ),
+            "inputs": [],
+            "allowed_paths": ["HELLO.md", "check_hello.py"],
+            "forbidden_paths": [],
+            "acceptance_criteria": [
+                {
+                    "criterion_id": "AC-EXEC-01",
+                    "rule": "HELLO.md finns med korrekt rubrik och ISO-datum, verifierat av check_hello.py",
+                    "verification_command": "python check_hello.py",
+                }
+            ],
+            "verification_commands": ["python check_hello.py"],
+            "dependencies": [],
+            "risk": "STANDARD",
+            "engine_requirement": {"role": "EXECUTION", "write": True, "structured_output": True},
+        }
+    ]
+}
 
 
 def main() -> int:
-    temp = tempfile.mkdtemp(prefix="kim-qualify-")
-    base = Path(temp)
+    # Never tempfile.mkdtemp here: its restrictive DACL makes Codex-sandbox-
+    # written files unreadable on Windows. A plain directory inherits normal
+    # ACLs and stays readable.
+    base = Path(tempfile.gettempdir()) / f"kim-qualify-{new_id('q')[2:10]}"
+    base.mkdir(parents=True)
     state_root = base / "state"
     workspace = base / "workspaces" / "real-engine-qualification"
     workspace.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +112,7 @@ def main() -> int:
         adapters={"codex": codex, "grok": grok},
         command_timeout_seconds=600,
     )
+    execution._fallback_plan = lambda contract: QUALIFICATION_PLAN
     run = execution.create_execution_run(
         bootstrap_runtime=runtime,
         bootstrap_run_id=run_id,
