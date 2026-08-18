@@ -430,7 +430,9 @@ class ExecutionRuntime:
         return contract, envelope, approval
 
     @staticmethod
-    def _plan_errors(plan: dict[str, Any]) -> list[str]:
+    def _plan_errors(
+        plan: dict[str, Any], mandatory_criterion_ids: list[str] | None = None
+    ) -> list[str]:
         errors: list[str] = []
         items = plan.get("work_packages")
         if not isinstance(items, list) or not items:
@@ -444,6 +446,27 @@ class ExecutionRuntime:
                     errors.append(f"work package {index} lacks {key}")
             errors.extend(validate_plan_paths(item))
         errors.extend(validate_dependency_graph([i for i in items if isinstance(i, dict)]))
+        # Every mandatory frozen criterion must be either covered by a work
+        # package or explicitly parked for the owner result test with a reason.
+        # Nothing may be silently dropped.
+        if mandatory_criterion_ids:
+            covered = {
+                criterion.get("criterion_id")
+                for item in items
+                if isinstance(item, dict)
+                for criterion in item.get("acceptance_criteria", [])
+                if isinstance(criterion, dict)
+            }
+            parked = {
+                entry.get("criterion_id")
+                for entry in plan.get("owner_parked_criteria", [])
+                if isinstance(entry, dict) and entry.get("reason")
+            }
+            for criterion_id in mandatory_criterion_ids:
+                if criterion_id not in covered and criterion_id not in parked:
+                    errors.append(
+                        f"mandatory criterion {criterion_id} is neither covered nor parked"
+                    )
         return errors
 
     def _fallback_plan(self, contract: dict[str, Any]) -> dict[str, Any]:
@@ -474,6 +497,11 @@ class ExecutionRuntime:
         if run["current-state"] != "APPROVED":
             raise InvalidTransitionError("Planning requires an APPROVED execution run")
         contract, envelope, approval = self._governing_records(run)
+        mandatory_ids = [
+            item["criterion_id"]
+            for item in contract["payload"]["acceptance_criteria"]
+            if item.get("severity") == "MANDATORY"
+        ]
         plan: dict[str, Any] | None = None
         planner_meta: dict[str, Any] = {"source": "FALLBACK_DETERMINISTIC"}
         try:
@@ -506,11 +534,20 @@ class ExecutionRuntime:
                 instruction=(
                     "Decompose this approved contract into small, independently "
                     "verifiable work packages with concrete verification commands "
-                    "runnable inside the workspace. Acceptance criteria are frozen: "
-                    "cover every mandatory criterion with at least one work package."
+                    "runnable inside the workspace. Acceptance criteria are frozen "
+                    "and may never be weakened: every mandatory criterion must "
+                    "either be covered by at least one work package, or — only "
+                    "when it genuinely cannot be verified without physical owner "
+                    "input (real photographs, physical control measurements) — be "
+                    "listed in owner_parked_criteria with the concrete physical "
+                    "evidence the owner must supply."
                 ),
             )
-            if result.ok and result.normalized and not self._plan_errors(result.normalized):
+            if (
+                result.ok
+                and result.normalized
+                and not self._plan_errors(result.normalized, mandatory_ids)
+            ):
                 plan = result.normalized
                 planner_meta = {
                     "source": "ENGINE",
@@ -522,7 +559,7 @@ class ExecutionRuntime:
                     "source": "FALLBACK_DETERMINISTIC",
                     "engine-id": decision.engine_id,
                     "rejected-reason": (
-                        self._plan_errors(result.normalized)
+                        self._plan_errors(result.normalized, mandatory_ids)
                         if result.ok and result.normalized
                         else (result.failure or {}).get("failure-code", "ENGINE_FAILURE")
                     ),
@@ -560,6 +597,7 @@ class ExecutionRuntime:
                 },
             )
         run["planner"] = planner_meta
+        run["parked-criteria"] = list(plan.get("owner_parked_criteria", []))
         run["work-packages"] = {
             record["wp-id"]: {
                 "wp-id": record["wp-id"],
@@ -723,10 +761,26 @@ class ExecutionRuntime:
             for record in work_packages
             for criterion in record["acceptance-criteria"]
         }
+        parked = {
+            entry.get("criterion_id"): entry.get("reason", "")
+            for entry in run.get("parked-criteria", [])
+        }
         criterion_results = []
         result = "PASS"
         for item in mandatory:
             criterion_id = item["criterion_id"]
+            if criterion_id in parked:
+                # Not weakened, not dropped: explicitly deferred to the owner
+                # result test because it needs physical owner evidence.
+                criterion_results.append(
+                    {
+                        "criterion_id": criterion_id,
+                        "result": "OWNER_EVIDENCE_REQUIRED",
+                        "evidence_refs": [],
+                        "notes": parked[criterion_id],
+                    }
+                )
+                continue
             wp_ok = criterion_id in covered
             all_verified = all(
                 states[record["wp-id"]]["state"] == "VERIFIED"
@@ -876,12 +930,27 @@ class ExecutionRuntime:
             "owner-decisions-parked": [
                 {"wp-id": item["wp-id"], "blocker": item["blocker"]}
                 for item in summary.get("blocked", [])
+            ]
+            + [
+                {"criterion-parked": entry}
+                for entry in run.get("parked-criteria", [])
             ],
             "verification-result": (verification or {}).get("result", "NOT_REACHED"),
             "receipt-id": (receipt or {}).get("receipt-id"),
             "next-owner-action": (
-                "OWNER_RESULT_TEST: start the delivered project and accept, request "
-                "change, reject, or stop."
+                (
+                    "OWNER_RESULT_TEST: start the delivered project and accept, "
+                    "request change, reject, or stop."
+                    + (
+                        " Parked criteria need your physical evidence: "
+                        + "; ".join(
+                            f"{entry.get('criterion_id')}: {entry.get('reason')}"
+                            for entry in run.get("parked-criteria", [])
+                        )
+                        if run.get("parked-criteria")
+                        else ""
+                    )
+                )
                 if receipt
                 else "OWNER_DECISION_REQUIRED: resolve blocked work packages."
             ),

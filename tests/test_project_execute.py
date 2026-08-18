@@ -299,6 +299,86 @@ class ExecuteToOwnerResultTestTests(ExecutionRuntimeTestBase):
         self.assertEqual("CANCELLED", run["current-state"])
 
 
+class ParkedCriteriaTests(ExecutionRuntimeTestBase):
+    def test_physical_criterion_is_parked_not_looped(self):
+        def planner(engine, role, package):
+            return engine._result(role, package, {
+                "owner_parked_criteria": [
+                    {
+                        "criterion_id": "AC-02",
+                        "reason": "Kräver verkligt kontrollfoto; ta en bild av referensobjektet",
+                    }
+                ],
+                "work_packages": [{
+                    "goal": "Build the technical part",
+                    "inputs": [],
+                    "allowed_paths": ["**"],
+                    "forbidden_paths": [],
+                    "acceptance_criteria": [
+                        {"criterion_id": "AC-01", "rule": "artifacts exist"}
+                    ],
+                    "verification_commands": ["python check.py"],
+                    "dependencies": [],
+                    "risk": "STANDARD",
+                    "engine_requirement": {"role": "EXECUTION", "write": True},
+                }],
+            })
+
+        runtime, bootstrap_id, target = self.bootstrap_complete("parked")
+        execution, _ = self.execution_runtime(
+            runtime, target, behaviors_by_engine={"claude": {"PLANNING": planner}}
+        )
+        run = execution.create_execution_run(
+            bootstrap_runtime=runtime, bootstrap_run_id=bootstrap_id, actor_label=self.actor
+        )
+        execution.plan(run["run-id"])
+        outcome = execution.execute(run["run-id"])
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", outcome["run"]["current-state"])
+        self.assertEqual("PASS", outcome["verification"]["result"])
+        statuses = {
+            item["criterion_id"]: item["result"]
+            for item in outcome["verification"]["criterion_results"]
+        }
+        self.assertEqual("OWNER_EVIDENCE_REQUIRED", statuses["AC-02"])
+        self.assertEqual("PASS", statuses["AC-01"])
+        report = json.loads(Path(outcome["report"]["report-path"]).read_text(encoding="utf-8"))
+        self.assertIn("kontrollfoto", report["next-owner-action"])
+
+    def test_plan_dropping_a_criterion_without_parking_is_rejected(self):
+        def planner(engine, role, package):
+            return engine._result(role, package, {
+                "owner_parked_criteria": [],
+                "work_packages": [{
+                    "goal": "Covers only AC-01",
+                    "inputs": [],
+                    "allowed_paths": ["**"],
+                    "forbidden_paths": [],
+                    "acceptance_criteria": [
+                        {"criterion_id": "AC-01", "rule": "artifacts exist"}
+                    ],
+                    "verification_commands": [],
+                    "dependencies": [],
+                    "risk": "STANDARD",
+                    "engine_requirement": {"role": "EXECUTION", "write": True},
+                }],
+            })
+
+        runtime, bootstrap_id, target = self.bootstrap_complete("dropped")
+        execution, _ = self.execution_runtime(
+            runtime, target, behaviors_by_engine={"claude": {"PLANNING": planner}}
+        )
+        run = execution.create_execution_run(
+            bootstrap_runtime=runtime, bootstrap_run_id=bootstrap_id, actor_label=self.actor
+        )
+        execution.plan(run["run-id"])
+        planned = execution.run_store.get(run["run-id"])
+        self.assertEqual("FALLBACK_DETERMINISTIC", planned["planner"]["source"])
+        self.assertIn(
+            "mandatory criterion AC-02 is neither covered nor parked",
+            planned["planner"]["rejected-reason"],
+        )
+
+
 class BlockedStopAndResumeTests(ExecutionRuntimeTestBase):
     def test_unfixable_wp_blocks_run_with_owner_decision_required(self):
         def broken(engine, role, package):
@@ -319,7 +399,10 @@ class BlockedStopAndResumeTests(ExecutionRuntimeTestBase):
                     "inputs": [],
                     "allowed_paths": ["**"],
                     "forbidden_paths": [],
-                    "acceptance_criteria": [{"criterion_id": "AC-01", "rule": "never passes"}],
+                    "acceptance_criteria": [
+                        {"criterion_id": "AC-01", "rule": "never passes"},
+                        {"criterion_id": "AC-02", "rule": "still never passes"},
+                    ],
                     "verification_commands": ["python check.py"],
                     "dependencies": [],
                     "risk": "STANDARD",

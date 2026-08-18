@@ -67,8 +67,20 @@ EXECUTION_PLAN_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "additionalProperties": False,
-    "required": ["work_packages"],
+    "required": ["work_packages", "owner_parked_criteria"],
     "properties": {
+        "owner_parked_criteria": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["criterion_id", "reason"],
+                "properties": {
+                    "criterion_id": {"type": "string", "minLength": 1},
+                    "reason": {"type": "string", "minLength": 1},
+                },
+            },
+        },
         "work_packages": {
             "type": "array",
             "minItems": 1,
