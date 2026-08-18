@@ -277,14 +277,19 @@ class ExecutionSupervisor:
                     argv,
                     cwd=self.workspace_root,
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=self.command_timeout_seconds,
                     check=False,
                 )
                 exit_code = completed.returncode
-                tail = (completed.stdout + "\n" + completed.stderr)[-4000:]
+                try:
+                    stdout = (completed.stdout or b"").decode("utf-8", errors="strict")
+                    stderr = (completed.stderr or b"").decode("utf-8", errors="strict")
+                    tail = (stdout + "\n" + stderr)[-4000:]
+                except UnicodeError:
+                    # Non-UTF-8 evidence is a verification failure, not something
+                    # to silently repair into lossy text.
+                    exit_code = exit_code if exit_code != 0 else -3
+                    tail = "NON_UTF8_TEST_OUTPUT"
             except subprocess.TimeoutExpired:
                 exit_code = -1
                 tail = f"TIMEOUT after {self.command_timeout_seconds}s"
