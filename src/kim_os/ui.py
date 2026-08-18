@@ -50,6 +50,8 @@ class ConsoleUI:
             try:
                 self.output("\n" + MENU)
                 choice = self.input("\nVal: ").strip()
+                if not choice:
+                    continue
                 if choice == "1":
                     self.start_project()
                 elif choice == "2":
@@ -420,6 +422,16 @@ class ConsoleUI:
         criteria = "\n".join(
             f"  - {item['criterion-id']}: {item['result']}" for item in receipt["criterion-results"]
         )
+        verification_target = receipt.get("verification-target", "LEGACY_UNSPECIFIED")
+        bootstrap_result = receipt.get("bootstrap-result", receipt["verification-result"])
+        project_status = receipt.get("project-implementation-status", "LEGACY_UNSPECIFIED")
+        project_criteria_status = receipt.get(
+            "project-acceptance-criteria-status", "LEGACY_UNSPECIFIED"
+        )
+        owner_result_acceptance = receipt.get(
+            "owner-result-acceptance", "LEGACY_UNSPECIFIED"
+        )
+        independence = receipt.get("verifier", {}).get("independence-level", "UNKNOWN")
         return f"""KÖRNINGSKVITTO
 Run: {receipt['run-id']}
 Skill: {receipt['skill-id']}
@@ -429,6 +441,12 @@ Contract revision: {receipt['contract-revision-id']}
 Executor: {receipt['executor']}
 Verifier: {receipt['verifier']}
 Result: {receipt['verification-result']}
+Verification target: {verification_target}
+Bootstrap result: {bootstrap_result}
+Project implementation status: {project_status}
+Project acceptance criteria: {project_criteria_status}
+Owner result acceptance: {owner_result_acceptance}
+Verification independence: {independence}
 Artifacts:
 {artifacts}
 Criteria:

@@ -1168,12 +1168,20 @@ class KimRuntime:
             to_state="VERIFYING",
         )
         intent = self.run_store.get_intent(run_id)
+        chain = self.ledger.verify(run_id)
         verification = self.verifier.verify(
             run=run,
             intent=intent,
             contract=contract,
             manifest=manifest,
             checkpoint=checkpoint,
+            approval=approval,
+            approval_records=self.approval_store.list_actions(run_id),
+            event_chain={
+                "valid": chain.valid,
+                "sequence": chain.sequence,
+                "head-hash": chain.head_hash,
+            },
         )
         run["verification-status"] = verification["result"]
         run["verifier"] = verification["verifier"]
@@ -1183,6 +1191,12 @@ class KimRuntime:
             actor={"type": "verifier", "id": self.adapter.adapter_id},
             payload={
                 "result": verification["result"],
+                "verification-target": verification["verification-target"],
+                "bootstrap-result": verification["bootstrap-result"],
+                "project-implementation-status": verification["project-implementation-status"],
+                "project-acceptance-criteria-status": verification[
+                    "project-acceptance-criteria-status"
+                ],
                 "criterion-results": verification["criterion-results"],
                 "independence-level": verification["verifier"]["independence-level"],
             },
@@ -1250,6 +1264,14 @@ class KimRuntime:
             "executor": run["executor"],
             "verifier": verification["verifier"],
             "verification-result": verification["result"],
+            "verification-target": verification["verification-target"],
+            "bootstrap-result": verification["bootstrap-result"],
+            "project-implementation-status": verification["project-implementation-status"],
+            "project-acceptance-criteria-status": verification[
+                "project-acceptance-criteria-status"
+            ],
+            "project-acceptance-criteria": verification["project-acceptance-criteria"],
+            "owner-result-acceptance": verification["owner-result-acceptance"],
             "criterion-results": verification["criterion-results"],
             "artifact-hashes": run["artifacts"],
             "checkpoint-id": checkpoint["checkpoint-id"],
@@ -1274,6 +1296,10 @@ class KimRuntime:
                 "receipt-id": receipt["receipt-id"],
                 "integrity-hash": receipt["integrity-hash"],
                 "verification-result": receipt["verification-result"],
+                "verification-target": receipt["verification-target"],
+                "project-acceptance-criteria-status": receipt[
+                    "project-acceptance-criteria-status"
+                ],
             },
         )
         return receipt
