@@ -71,7 +71,7 @@ class SettingsView(QWidget):
         core.box.addWidget(autonomous_note)
 
         verbosity_row = hbox(spacing=8)
-        verbosity_label = QLabel("Verbosity")
+        verbosity_label = QLabel("Detaljnivå (verbosity)")
         verbosity_label.setObjectName("Dim")
         self.verbosity = QComboBox()
         self.verbosity.addItems(["quiet", "normal", "verbose"])

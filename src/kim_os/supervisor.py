@@ -229,6 +229,7 @@ class ExecutionSupervisor:
             elif interrupted == "BLOCKED":
                 blocker = state.get("blocker") or {}
                 violating = (blocker.get("detail") or {}).get("paths") or []
+                failure = (blocker.get("detail") or {}).get("failure") or {}
                 if (
                     blocker.get("blocker-reason") == "SCOPE_VIOLATION"
                     and violating
@@ -242,6 +243,25 @@ class ExecutionSupervisor:
                     notes.append(
                         f"{wp_id}: SCOPE_VIOLATION covered only ignorable cache "
                         "artifacts; re-queued as READY"
+                    )
+                elif (
+                    blocker.get("blocker-reason")
+                    in {"REVIEW_INVOCATION_FAILED", "ENGINE_INVOCATION_FAILED"}
+                    and failure.get("retryability") == "RETRYABLE"
+                ):
+                    # A transient engine outage (CLI crash, rate limit) is not
+                    # a defect in the work: re-check deterministically. Review
+                    # failures re-enter at TESTING (tests then a fresh review);
+                    # execute failures re-queue the package.
+                    state["state"] = (
+                        "TESTING"
+                        if blocker.get("blocker-reason") == "REVIEW_INVOCATION_FAILED"
+                        else "READY"
+                    )
+                    state["blocker"] = None
+                    notes.append(
+                        f"{wp_id}: transient RETRYABLE engine failure "
+                        f"({blocker.get('blocker-reason')}); re-queued"
                     )
             states[wp_id] = state
         return states, notes
@@ -474,6 +494,10 @@ class ExecutionSupervisor:
                 return "STOPPED"
             test_result = self.run_verification_commands(record)
             if test_result["pass"]:
+                # The green outcomes belong to the record of work: a clean
+                # first-try pass must be visible in the report, not only in
+                # the event payload.
+                states[wp_id]["last-tests"] = test_result["outcomes"]
                 self._transition(
                     states, wp_id, "REVIEWING", {"tests": test_result["outcomes"]}
                 )

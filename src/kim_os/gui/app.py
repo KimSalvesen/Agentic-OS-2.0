@@ -256,19 +256,30 @@ class MainWindow(QMainWindow):
         if self._poll_inflight and not force:
             return
         self._poll_inflight = True
+        # Generation counter: a forced poll may overlap an in-flight one, and
+        # only the newest result may paint the window — an older snapshot
+        # arriving late must never overwrite fresher state.
+        self._snapshot_gen = getattr(self, "_snapshot_gen", 0) + 1
+        generation = self._snapshot_gen
         self.invoker.run(
             self.services.snapshot,
-            on_done=self._snapshot_ready,
-            on_error=self._snapshot_failed,
+            on_done=lambda snapshot: self._snapshot_ready(snapshot, generation),
+            on_error=lambda msg, tech: self._snapshot_failed(msg, tech, generation),
         )
 
-    def _snapshot_ready(self, snapshot: SnapshotVM) -> None:
+    def _snapshot_ready(self, snapshot: SnapshotVM, generation: int = 0) -> None:
+        if generation and generation != getattr(self, "_snapshot_gen", 0):
+            return
         self._poll_inflight = False
         self.current_snapshot = snapshot
         self._distribute(snapshot)
 
-    def _snapshot_failed(self, _message: str, _technical: str) -> None:
+    def _snapshot_failed(
+        self, _message: str, _technical: str, generation: int = 0
+    ) -> None:
         # Store temporarily unavailable: keep the last snapshot; never guess.
+        if generation and generation != getattr(self, "_snapshot_gen", 0):
+            return
         self._poll_inflight = False
         self.system_chip.set_status("STATE OTILLGÄNGLIG", "error")
 
@@ -318,12 +329,17 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        busy_work = None
         if self.view_new_project.busy:
+            busy_work = "Projektanalysen"
+        elif getattr(self.view_contract, "_busy", False):
+            busy_work = "Kontraktsarbetet (godkännande eller ändring)"
+        if busy_work:
             if not self.confirm(
-                "Analys pågår",
-                "Projektanalysen pågår i detta fönster. Om du stänger nu kan den "
-                "avbrytas; körningen kan senare återupptas från Väntande beslut.\n\n"
-                "Stänga ändå?",
+                "Arbete pågår i detta fönster",
+                f"{busy_work} pågår i detta fönster och kan avbrytas om du "
+                "stänger nu; körningen kan senare återupptas från Väntande "
+                "beslut eller Aktiva körningar.\n\nStänga ändå?",
             ):
                 event.ignore()
                 return

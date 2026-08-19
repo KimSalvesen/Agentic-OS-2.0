@@ -44,6 +44,7 @@ class RunDetail:
     receipt: vm.ReceiptVM | None
     result: vm.ResultVM | None
     raw_run: dict[str, Any]
+    events_error: str = ""
 
 
 class CommandCenter:
@@ -62,6 +63,7 @@ class CommandCenter:
         self.settings = SettingsStore(self.paths)
         self._action_lock = threading.Lock()
         self._bootstrap_runtime: KimRuntime | None = None
+        self._engine_lock = threading.Lock()
         self._engine_capabilities: dict[str, dict[str, Any] | None] = {
             engine_id: None for engine_id in ENGINE_IDS
         }
@@ -130,7 +132,8 @@ class CommandCenter:
             contract = vm.contract_vm(contract_raw, raw)
         except (FileNotFoundError, OSError, ValueError, RecordIntegrityError):
             contract = None
-        events = tuple(vm.event_vm(event) for event in self._safe_events(run_id))
+        raw_events, events_error = self._safe_events(run_id)
+        events = tuple(vm.event_vm(event) for event in raw_events)
         receipt = self._latest_receipt_vm(run_id)
         result = None
         if run.kind == "EXECUTION" and raw.get("report-path"):
@@ -145,6 +148,7 @@ class CommandCenter:
             receipt=receipt,
             result=result,
             raw_run=raw,
+            events_error=events_error,
         )
 
     def latest_contract(self, run_id: str) -> vm.ContractVM:
@@ -182,11 +186,15 @@ class CommandCenter:
             return vm.receipt_vm(record, integrity_ok=False) if record else None
         return vm.receipt_vm(record) if record else None
 
-    def _safe_events(self, run_id: str) -> list[dict[str, Any]]:
+    def _safe_events(self, run_id: str) -> tuple[list[dict[str, Any]], str]:
+        """Ledger read for display. A read failure is surfaced as text —
+
+        an empty timeline must be distinguishable from an unreadable one."""
+
         try:
-            return self.ledger.read(run_id)
-        except Exception:
-            return []
+            return self.ledger.read(run_id), ""
+        except Exception as exc:
+            return [], str(exc)
 
     @staticmethod
     def _safe_json(path: Path) -> dict[str, Any] | None:
@@ -199,13 +207,17 @@ class CommandCenter:
 
     def engine_vms(self, *, working: dict[str, str] | None = None) -> list[vm.EngineVM]:
         working = working or {}
+        with self._engine_lock:
+            capabilities = dict(self._engine_capabilities)
+            errors = dict(self._engine_errors)
+            probing = self._probing
         return [
             vm.engine_vm(
                 engine_id,
-                self._engine_capabilities.get(engine_id),
+                capabilities.get(engine_id),
                 working_on=working.get(engine_id, ""),
-                probing=self._probing and self._engine_capabilities.get(engine_id) is None,
-                error=self._engine_errors.get(engine_id, ""),
+                probing=probing and capabilities.get(engine_id) is None,
+                error=errors.get(engine_id, ""),
             )
             for engine_id in ENGINE_IDS
         ]
@@ -217,7 +229,8 @@ class CommandCenter:
         from ..engines.codex import CodexAdapter
         from ..engines.grok import GrokAdapter
 
-        self._probing = True
+        with self._engine_lock:
+            self._probing = True
         factories = {
             "claude": ClaudeAdapter,
             "codex": CodexAdapter,
@@ -226,14 +239,20 @@ class CommandCenter:
         try:
             for engine_id, factory in factories.items():
                 try:
-                    capability = factory(self.paths, self.repo_root).detect()
-                    self._engine_capabilities[engine_id] = capability.as_dict()
-                    self._engine_errors.pop(engine_id, None)
+                    capability = factory(self.paths, self.repo_root).detect().as_dict()
+                    error = None
                 except Exception as exc:
-                    self._engine_capabilities[engine_id] = None
-                    self._engine_errors[engine_id] = str(exc)
+                    capability = None
+                    error = str(exc)
+                with self._engine_lock:
+                    self._engine_capabilities[engine_id] = capability
+                    if error is None:
+                        self._engine_errors.pop(engine_id, None)
+                    else:
+                        self._engine_errors[engine_id] = error
         finally:
-            self._probing = False
+            with self._engine_lock:
+                self._probing = False
         return self.engine_vms()
 
     # ------------------------------------------- bootstrap owner flow
@@ -453,16 +472,45 @@ class CommandCenter:
         os.startfile(launcher)  # type: ignore[attr-defined]
         return launcher
 
-    @staticmethod
-    def open_folder(path: str) -> None:
-        target = Path(path).resolve(strict=False)
+    _EXECUTABLE_SUFFIXES = {
+        ".cmd", ".bat", ".exe", ".ps1", ".lnk", ".msi", ".vbs", ".js", ".com", ".scr",
+    }
+
+    def _confine(self, path: str) -> Path:
+        """Only paths inside the state root or a canonical project workspace
+
+        may be opened; run projections are data, never a license to execute
+        or open arbitrary locations."""
+
+        resolved = Path(path).resolve(strict=False)
+        roots = [self.paths.root]
+        for run in self.run_store.list():
+            workspace = run.get("project-workspace")
+            if workspace:
+                roots.append(Path(str(workspace)).resolve(strict=False))
+        for root in roots:
+            try:
+                resolved.relative_to(root)
+                return resolved
+            except ValueError:
+                continue
+        raise KimOSError(
+            f"Sökvägen ligger utanför KIM OS-godkända områden: {resolved}"
+        )
+
+    def open_folder(self, path: str) -> None:
+        target = self._confine(path)
         if not target.is_dir():
             raise KimOSError(f"Mappen finns inte: {target}")
         os.startfile(str(target))  # type: ignore[attr-defined]
 
-    @staticmethod
-    def open_file(path: str) -> None:
-        target = Path(path).resolve(strict=False)
+    def open_file(self, path: str) -> None:
+        target = self._confine(path)
+        if target.suffix.lower() in self._EXECUTABLE_SUFFIXES:
+            raise KimOSError(
+                "Körbara filer öppnas inte härifrån; använd ÖPPNA PROGRAMMET "
+                "som bara startar en validerad launcher."
+            )
         if not target.is_file():
             raise KimOSError(f"Filen finns inte: {target}")
         os.startfile(str(target))  # type: ignore[attr-defined]

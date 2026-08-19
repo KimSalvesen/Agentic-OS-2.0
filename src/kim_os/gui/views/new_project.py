@@ -83,7 +83,7 @@ class NewProjectView(QWidget):
         self.activity_engine = QLabel("")
         self.activity_engine.setObjectName("Dim")
         self.activity_phase = QLabel("Aktuell fas: UNDERSTANDING")
-        self.activity_elapsed = QLabel("Elapsed: 00:00:00")
+        self.activity_elapsed = QLabel("Tid: 00:00:00")
         self.activity_last = QLabel("")
         self.activity_last.setWordWrap(True)
         for label in (
@@ -113,7 +113,7 @@ class NewProjectView(QWidget):
         seconds = int(time.monotonic() - self._started_at)
         hours, remainder = divmod(seconds, 3600)
         minutes, secs = divmod(remainder, 60)
-        self.activity_elapsed.setText(f"Elapsed: {hours:02d}:{minutes:02d}:{secs:02d}")
+        self.activity_elapsed.setText(f"Tid: {hours:02d}:{minutes:02d}:{secs:02d}")
 
     def _progress(self, update: dict) -> None:
         phase = update.get("phase")

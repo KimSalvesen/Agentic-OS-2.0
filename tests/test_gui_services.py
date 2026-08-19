@@ -286,12 +286,15 @@ class RunnerGuardTests(ServicesTestBase):
                 "heartbeat-at": utc_now(),
             },
         )
-        with mock.patch.object(
-            CommandCenter,
-            "_spawn_runner_locked",
-            lambda self, rid: 4712,
-        ) as _:
+        # The real guard must run; only the process launch is faked, so a
+        # regression that treats any status file as active is caught here.
+        with mock.patch("kim_os.gui.services.subprocess.Popen") as popen:
+            popen.return_value.pid = 4712
             self.assertEqual(4712, services.resume_execution(run_id))
+            self.assertEqual(1, popen.call_count)
+            arguments = popen.call_args.args[0]
+            self.assertIn("kim_os.exec_runner", arguments)
+            self.assertIn(run_id, arguments)
 
 
 class DefaultsTests(ServicesTestBase):

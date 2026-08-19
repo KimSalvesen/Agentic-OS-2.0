@@ -291,6 +291,40 @@ class EngineAndEventTests(unittest.TestCase):
         self.assertIn("WP-004", event.label)
         self.assertIn("Verifierat", event.label)
 
+    def test_result_vm_counts_clean_pass_report(self):
+        """A first-try PASS run must show its green outcomes, not 0/0.
+
+        The report shape mirrors _write_report: passing outcomes come from the
+        work packages' last-tests lists."""
+
+        run = vm.run_vm(
+            execution_run(
+                **{
+                    "current-state": "AWAITING_OWNER_RESULT_TEST",
+                    "work-packages": {
+                        "wp-1": wp_state(
+                            "wp-run-e-001", "VERIFIED", **{"assigned-engine": "codex"}
+                        )
+                    },
+                }
+            )
+        )
+        report = {
+            "tests": [
+                [
+                    {"command": "python -m unittest", "exit-code": 0},
+                    {"command": "python check.py", "exit-code": 0},
+                ]
+            ],
+            "reviews": [],
+            "repair-loops": 0,
+            "known-limitations": [],
+            "verification-result": "PASS",
+        }
+        result = vm.result_vm(run, report, None, None)
+        self.assertEqual(2, result.tests_passed)
+        self.assertEqual(2, result.tests_total)
+
     def test_result_vm_counts_tests_and_engines(self):
         run = vm.run_vm(
             execution_run(

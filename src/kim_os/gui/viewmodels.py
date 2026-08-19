@@ -735,9 +735,11 @@ def snapshot_vm(runs: list[RunVM], *, now: datetime | None = None) -> SnapshotVM
         for run in runs
         if run.kind == "EXECUTION" and run.state == "AWAITING_OWNER_RESULT_TEST"
     ]
-    current = next(
-        (run for run in working if run.kind == "EXECUTION"),
-        None,
+    executions = [run for run in working if run.kind == "EXECUTION"]
+    current = (
+        max(executions, key=lambda run: str(run.updated_at or ""))
+        if executions
+        else None
     )
     projects = projects_from_runs(runs)
     active_projects = {run.workspace for run in active}

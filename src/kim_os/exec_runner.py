@@ -45,6 +45,50 @@ def runner_status_path(paths: RuntimePaths, run_id: str) -> Path:
     return paths.run(run_id) / "runner-status.json"
 
 
+def runner_lock_path(paths: RuntimePaths, run_id: str) -> Path:
+    return paths.run(run_id) / "runner.lock"
+
+
+def acquire_runner_lock(paths: RuntimePaths, run_id: str) -> bool:
+    """Exclusive-create lock so two runners can never race one run.
+
+    The heartbeat check alone is check-then-act; the lock file closes that
+    window. A lock whose recorded pid is dead is stale and is broken once.
+    """
+
+    path = runner_lock_path(paths, run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(descriptor, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(descriptor)
+            return True
+        except FileExistsError:
+            try:
+                holder = int(path.read_text(encoding="utf-8").strip() or "0")
+            except (OSError, ValueError):
+                holder = 0
+            if holder and pid_alive(holder):
+                return False
+            try:
+                path.unlink()
+            except OSError:
+                return False
+    return False
+
+
+def release_runner_lock(paths: RuntimePaths, run_id: str) -> None:
+    path = runner_lock_path(paths, run_id)
+    try:
+        if int(path.read_text(encoding="utf-8").strip() or "0") == os.getpid():
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
 def read_runner_status(paths: RuntimePaths, run_id: str) -> dict[str, Any] | None:
     path = runner_status_path(paths, run_id)
     if not path.exists():
@@ -180,6 +224,18 @@ def run_detached(run_id: str, paths: RuntimePaths, repo_root: Path, log: TextIO)
             flush=True,
         )
         return EXIT_ALREADY_RUNNING
+    if not acquire_runner_lock(paths, run_id):
+        print(f"{utc_now()} refusing start: runner lock is held", file=log, flush=True)
+        return EXIT_ALREADY_RUNNING
+    try:
+        return _run_locked(run_id, paths, repo_root, log, status)
+    finally:
+        release_runner_lock(paths, run_id)
+
+
+def _run_locked(
+    run_id: str, paths: RuntimePaths, repo_root: Path, log: TextIO, status: _StatusWriter
+) -> int:
     status.write("STARTING")
     adapters = build_adapters(paths, repo_root, log)
     if not adapters:

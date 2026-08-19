@@ -75,7 +75,7 @@ class RunsView(QWidget):
             info_parts = [
                 "Bootstrap" if run.kind == "BOOTSTRAP" else "Autonom exekvering",
                 run.progress_text,
-                f"Elapsed: {run.elapsed}",
+                f"Tid: {run.elapsed}",
             ]
             info = QLabel("  ·  ".join(part for part in info_parts if part))
             info.setObjectName("Dim")
@@ -144,6 +144,7 @@ class RunDetailView(QWidget):
         self.app = app
         self.run_id: str | None = None
         self._rendered_key: tuple | None = None
+        self._action_busy = False
         outer = vbox(self, margin=0, spacing=0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -292,7 +293,7 @@ class RunDetailView(QWidget):
         parts = [
             "Autonom exekvering" if run.kind == "EXECUTION" else "Bootstrap",
             run.progress_text,
-            f"Elapsed: {run.elapsed}",
+            f"Tid: {run.elapsed}",
             f"Nästa steg: {run.next_action_label}",
         ]
         self.summary.setText("  ·  ".join(part for part in parts if part))
@@ -324,6 +325,11 @@ class RunDetailView(QWidget):
             self.heartbeat.setText("")
 
         self.timeline.set_events(list(detail.events))
+        if detail.events_error:
+            self.timeline.clear()
+            self.timeline.addItem(
+                "Händelserna kunde inte läsas — ledgerfel. Se Visa tekniska detaljer."
+            )
         self.tech_run.set_value(run.run_id)
         self.tech_next.set_value(run.next_action or "—")
         self.tech_workspace.set_value(run.workspace)
@@ -343,6 +349,12 @@ class RunDetailView(QWidget):
             and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}
         )
         self.resume_button.setVisible(can_resume)
+        for button in (self.resume_button, self.stop_button, self.cancel_button):
+            button.setEnabled(not self._action_busy)
+        if self.app.show_technical:
+            for disclosure in (self.timeline_disclosure,):
+                if not disclosure.toggle.isChecked():
+                    disclosure.toggle.setChecked(True)
 
     # ---------------------------------------------------------------- actions
 
@@ -353,24 +365,32 @@ class RunDetailView(QWidget):
         if self.run_id:
             self.app.show_result(self.run_id)
 
+    def _set_action_busy(self, busy: bool) -> None:
+        self._action_busy = busy
+        for button in (self.resume_button, self.stop_button, self.cancel_button):
+            button.setEnabled(not busy)
+
     def _resume(self) -> None:
-        if not self.run_id:
+        if not self.run_id or self._action_busy:
             return
         run_id = self.run_id
         services = self.app.services
+        self._set_action_busy(True)
         self.app.invoker.run(
             lambda: services.resume_execution(run_id),
             on_done=lambda pid: (
+                self._set_action_busy(False),
                 self.app.toast(f"Körningen återupptas (process {pid})."),
                 self.load(run_id),
             ),
-            on_error=lambda msg, tech: self.app.show_error(
-                "Kunde inte återuppta", msg, tech
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Kunde inte återuppta", msg, tech),
             ),
         )
 
     def _stop(self) -> None:
-        if not self.run_id:
+        if not self.run_id or self._action_busy:
             return
         if not self.app.confirm(
             "STOPPA",
@@ -380,17 +400,22 @@ class RunDetailView(QWidget):
             return
         run_id = self.run_id
         services = self.app.services
+        self._set_action_busy(True)
         self.app.invoker.run(
             lambda: services.stop_execution(run_id, services.actor_label()),
             on_done=lambda _run: (
+                self._set_action_busy(False),
                 self.app.toast("Stopp begärt — körningen avslutas."),
                 self.load(run_id),
             ),
-            on_error=lambda msg, tech: self.app.show_error("Kunde inte stoppa", msg, tech),
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Kunde inte stoppa", msg, tech),
+            ),
         )
 
     def _cancel(self) -> None:
-        if not self.run_id:
+        if not self.run_id or self._action_busy:
             return
         if not self.app.confirm(
             "AVBRYT KÖRNINGEN",
@@ -406,12 +431,17 @@ class RunDetailView(QWidget):
                 return services.stop_execution(run_id, services.actor_label())
             return services.cancel_bootstrap(run_id, services.actor_label())
 
+        self._set_action_busy(True)
         self.app.invoker.run(
             lambda: do_cancel(),
             on_done=lambda _run: (
+                self._set_action_busy(False),
                 self.app.toast("Körningen avbröts."),
                 self.load(run_id),
                 self.app.refresh_now(),
             ),
-            on_error=lambda msg, tech: self.app.show_error("Kunde inte avbryta", msg, tech),
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Kunde inte avbryta", msg, tech),
+            ),
         )

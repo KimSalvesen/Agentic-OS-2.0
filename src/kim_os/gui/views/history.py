@@ -30,11 +30,11 @@ class ReceiptDialog(QDialog):
         title.setObjectName("H2")
         box.addWidget(title)
         for key, value in (
-            ("Receipt ID", receipt.receipt_id),
+            ("Kvitto-ID", receipt.receipt_id),
             ("Run", receipt.run_id),
-            ("Result", receipt.result),
+            ("Resultat", receipt.result),
             ("Utfärdat", format_datetime(receipt.issued_at)),
-            ("Owner acceptance", receipt.owner_acceptance or "—"),
+            ("Ägargodkännande", receipt.owner_acceptance or "—"),
             ("Verifieringsmål", receipt.verification_target or "—"),
             ("Oberoende", receipt.independence or "—"),
             ("Integritet", receipt.integrity),
@@ -120,7 +120,9 @@ class HistoryView(QWidget):
         self.app.invoker.run(
             self.app.services.receipts,
             on_done=self._render_receipts,
-            on_error=lambda msg, tech: None,
+            on_error=lambda msg, tech: self.app.show_error(
+                "Kvitton kunde inte läsas", msg, tech
+            ),
         )
 
     def _render_receipts(self, receipts: list[ReceiptVM]) -> None:

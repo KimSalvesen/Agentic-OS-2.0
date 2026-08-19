@@ -107,7 +107,7 @@ class OverviewView(QWidget):
             self.current_progress.setText(
                 "  ·  ".join(part for part in (progress, phase) if part)
             )
-            self.current_elapsed.setText(f"Elapsed: {current.elapsed}")
+            self.current_elapsed.setText(f"Tid: {current.elapsed}")
             self.current_last_event.setText(
                 f"Senaste händelse: {current.last_event_label}"
             )

@@ -108,7 +108,7 @@ class _LedgerJournal(SupervisorJournal):
 
     def save_states(self, states):
         self.run["work-packages"] = states
-        self.execution.run_store.save_projection(self.run)
+        self.execution.save_run_projection(self.run)
 
     def observe(self, update):
         observer = self.execution.progress_observer
@@ -176,8 +176,33 @@ class ExecutionRuntime:
         run["updated-at"] = event["timestamp"]
         if to_state:
             run["current-state"] = to_state
-        self.run_store.save_projection(run)
+        self.save_run_projection(run)
         return event
+
+    def save_run_projection(self, run: dict[str, Any]) -> None:
+        """Persist the in-memory projection without clobbering a concurrent stop.
+
+        Another process (GUI or CLI STOP) may have set stop-requested or driven
+        the run terminal on disk while this process holds an older in-memory
+        copy. Those owner facts always survive: the stop flag is merged in, and
+        a run that is already terminal on disk is never resurrected — instead
+        the in-memory copy inherits the stop so the supervisor loop halts.
+        """
+
+        try:
+            disk = self.run_store.get(run["run-id"])
+        except (OSError, ValueError, FileNotFoundError):
+            disk = None
+        if disk is not None:
+            if disk.get("stop-requested") is True:
+                run["stop-requested"] = True
+            if (
+                disk.get("current-state") in TERMINAL_EXECUTION_STATES
+                and run.get("current-state") not in TERMINAL_EXECUTION_STATES
+            ):
+                run["stop-requested"] = True
+                return
+        self.run_store.save_projection(run)
 
     def _get_run(self, run_id: str) -> dict[str, Any]:
         run = self.run_store.get(run_id)
@@ -1106,6 +1131,11 @@ class ExecutionRuntime:
                 for state in states.values()
                 for attempt in state.get("attempts", [])
                 if attempt.get("tests")
+            ]
+            + [
+                state["last-tests"]
+                for state in states.values()
+                if state.get("last-tests")
             ],
             "reviews": [
                 {

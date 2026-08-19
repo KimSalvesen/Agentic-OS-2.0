@@ -87,10 +87,10 @@ class EnginesView(QWidget):
             detected = "JA" if engine.status in {"AVAILABLE", "WORKING"} else (
                 "SÖKER …" if engine.status == "PROBING" else "NEJ"
             )
-            card.box.addWidget(KeyValueRow("Detected", detected))
+            card.box.addWidget(KeyValueRow("Hittad", detected))
             card.box.addWidget(KeyValueRow("Version", engine.version or "—"))
             card.box.addWidget(
-                KeyValueRow("Capabilities", ", ".join(engine.role_labels) or "—")
+                KeyValueRow("Förmågor", ", ".join(engine.role_labels) or "—")
             )
             if engine.detail:
                 card.box.addWidget(KeyValueRow("Fel", engine.detail))

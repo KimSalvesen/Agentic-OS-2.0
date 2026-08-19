@@ -170,6 +170,8 @@ class ContractView(QWidget):
         self.sections_box.addWidget(card)
 
     def _render(self, contract: ContractVM) -> None:
+        if contract.run_id != self.run_id:
+            return  # stale async result: the owner opened another contract
         self.contract = contract
         self.title.setText(f"FÖRSTÅELSE — {contract.project_name}")
         self.revision_chip.set_palette(self.app.palette_map)
@@ -202,6 +204,8 @@ class ContractView(QWidget):
         self.tech_revision.set_value(contract.revision_id)
         self.tech_hash.set_value(contract.contract_hash)
         self.tech_run.set_value(contract.run_id)
+        if self.app.show_technical and not self.disclosure.toggle.isChecked():
+            self.disclosure.toggle.setChecked(True)
 
         autonomous = self.app.services.load_settings().get("autonomous-execution") is True
         self.disclosure_note.setText(
@@ -214,8 +218,11 @@ class ContractView(QWidget):
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._busy = busy
-        for button in (self.approve, self.change, self.reject, self.cancel):
+        for button in (self.change, self.reject, self.cancel):
             button.setEnabled(not busy)
+        # Approve is only ever enabled by _render, which knows whether
+        # blocking questions remain in the freshly loaded revision.
+        self.approve.setEnabled(False)
         self.busy_label.setText(message)
 
     def _approve(self) -> None:

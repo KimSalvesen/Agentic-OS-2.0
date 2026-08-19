@@ -122,6 +122,77 @@ class RunnerDispatchTests(ExecutionRuntimeTestBase):
         run = runtime.run_store.get(run_id)
         self.assertEqual("APPROVED", run["current-state"])
 
+    def test_runner_lock_blocks_second_acquirer_and_breaks_stale(self):
+        runtime, run_id, target = self._approved_execution_run("runner-lock")
+        paths = self._paths()
+        self.assertTrue(exec_runner.acquire_runner_lock(paths, run_id))
+        # Our own live pid holds the lock: a second acquire must fail.
+        self.assertFalse(exec_runner.acquire_runner_lock(paths, run_id))
+        exec_runner.release_runner_lock(paths, run_id)
+        # A dead holder is stale and is broken.
+        exec_runner.runner_lock_path(paths, run_id).write_text(
+            "999999999", encoding="utf-8"
+        )
+        self.assertTrue(exec_runner.acquire_runner_lock(paths, run_id))
+        exec_runner.release_runner_lock(paths, run_id)
+
+    def test_cross_process_stop_survives_stale_in_memory_saves(self):
+        """An owner STOP from another process must never be clobbered by the
+
+        runner's older in-memory projection (Grok finding: sticky stop)."""
+
+        from kim_os.execution import ExecutionRuntime
+
+        runtime, run_id, target = self._approved_execution_run("sticky-stop")
+        holder = {"path": str(target)}
+        adapters = {
+            engine: ScriptedEngine(engine, holder)
+            for engine in ("claude", "codex", "grok")
+        }
+        runner_side = ExecutionRuntime(paths=runtime.paths, adapters=adapters)
+        runner_side.plan(run_id)
+        stale_run = runner_side.run_store.get(run_id)  # in-memory copy: PLANNED
+
+        owner_side = ExecutionRuntime(paths=runtime.paths, adapters={})
+        owner_side.stop(run_id, self.actor)
+        self.assertEqual(
+            "CANCELLED", runner_side.run_store.get(run_id)["current-state"]
+        )
+
+        # The runner (unaware) saves its stale projection: the terminal state
+        # on disk must survive and the stale copy must inherit the stop.
+        runner_side.save_run_projection(stale_run)
+        disk = runner_side.run_store.get(run_id)
+        self.assertEqual("CANCELLED", disk["current-state"])
+        self.assertTrue(stale_run.get("stop-requested"))
+
+    def test_recovery_requeues_transient_engine_failures(self):
+        from kim_os.execution import ExecutionRuntime
+        from kim_os.supervisor import ExecutionSupervisor
+        from kim_os.workpackages import WorkPackageStore
+
+        runtime, run_id, target = self._approved_execution_run("retryable")
+        holder = {"path": str(target)}
+        adapters = {
+            engine: ScriptedEngine(engine, holder)
+            for engine in ("claude", "codex", "grok")
+        }
+        execution = ExecutionRuntime(paths=runtime.paths, adapters=adapters)
+        execution.plan(run_id)
+        records = WorkPackageStore(runtime.paths).list(run_id)
+        run = execution.run_store.get(run_id)
+        states = run["work-packages"]
+        wp_id = records[0]["wp-id"]
+        states[wp_id]["state"] = "BLOCKED"
+        states[wp_id]["blocker"] = {
+            "blocker-reason": "REVIEW_INVOCATION_FAILED",
+            "detail": {"failure": {"retryability": "RETRYABLE"}},
+        }
+        recovered, notes = ExecutionSupervisor.recover_states(records, states)
+        self.assertEqual("TESTING", recovered[wp_id]["state"])
+        self.assertIsNone(recovered[wp_id]["blocker"])
+        self.assertTrue(any("transient" in note for note in notes))
+
     def test_runner_no_op_when_run_awaits_owner(self):
         runtime, run_id, target = self._approved_execution_run("runner-idem")
         paths = self._paths()

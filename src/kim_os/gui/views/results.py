@@ -87,6 +87,8 @@ class ResultDetailView(QWidget):
         self.app = app
         self.run_id: str | None = None
         self._detail: RunDetail | None = None
+        self._busy = False
+        self._awaiting = False
         outer = vbox(self, margin=0, spacing=0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -175,9 +177,9 @@ class ResultDetailView(QWidget):
         receipt_title = QLabel("RESULTATKVITTO")
         receipt_title.setObjectName("H2")
         self.receipt_card.box.addWidget(receipt_title)
-        self.rc_result = KeyValueRow("Result")
-        self.rc_owner = KeyValueRow("Owner acceptance")
-        self.rc_id = KeyValueRow("Receipt ID")
+        self.rc_result = KeyValueRow("Resultat")
+        self.rc_owner = KeyValueRow("Ägargodkännande")
+        self.rc_id = KeyValueRow("Kvitto-ID")
         self.rc_integrity = KeyValueRow("Hash/integritet")
         self.rc_independence = KeyValueRow("Verifieringsoberoende")
         for row in (
@@ -225,6 +227,8 @@ class ResultDetailView(QWidget):
         )
 
     def _render(self, detail: RunDetail) -> None:
+        if detail.run.run_id != self.run_id:
+            return  # stale async result: the owner opened another result
         self._detail = detail
         run = detail.run
         result = detail.result
@@ -294,10 +298,18 @@ class ResultDetailView(QWidget):
         else:
             self.receipt_card.setVisible(False)
 
+        self._awaiting = awaiting
         for button in (self.accept, self.request_change, self.reject, self.stop):
-            button.setEnabled(awaiting)
+            button.setEnabled(awaiting and not self._busy)
+        if self.app.show_technical and not self.receipt_tech.toggle.isChecked():
+            self.receipt_tech.toggle.setChecked(True)
 
     # ---------------------------------------------------------------- actions
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for button in (self.accept, self.request_change, self.reject, self.stop):
+            button.setEnabled(self._awaiting and not busy)
 
     def _open_app(self) -> None:
         if not self._detail:
@@ -350,26 +362,29 @@ class ResultDetailView(QWidget):
             ),
         }
         title, message = prompts[decision]
-        if not self.app.confirm(title, message):
+        if self._busy or not self.app.confirm(title, message):
             return
         run_id = self.run_id
         services = self.app.services
+        self._set_busy(True)
         self.app.invoker.run(
             lambda: services.owner_result_decision(
                 run_id, services.actor_label(), decision
             ),
             on_done=lambda _run: (
+                self._set_busy(False),
                 self.app.toast("Ditt beslut är registrerat."),
                 self.load(run_id),
                 self.app.refresh_now(),
             ),
-            on_error=lambda msg, tech: self.app.show_error(
-                "Beslutet kunde inte registreras", msg, tech
+            on_error=lambda msg, tech: (
+                self._set_busy(False),
+                self.app.show_error("Beslutet kunde inte registreras", msg, tech),
             ),
         )
 
     def _request_change(self) -> None:
-        if not self.run_id:
+        if not self.run_id or self._busy:
             return
         dialog = ChangeDialog(self, "Vad vill du ändra i resultatet?")
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -380,18 +395,21 @@ class ResultDetailView(QWidget):
             return
         run_id = self.run_id
         services = self.app.services
+        self._set_busy(True)
         self.app.invoker.run(
             lambda: services.request_result_change(
                 run_id, services.actor_label(), change_text
             ),
             on_done=lambda _outcome: (
+                self._set_busy(False),
                 self.app.toast(
                     "Ändringen är registrerad — KIM OS planerar och bygger vidare autonomt."
                 ),
                 self.app.refresh_now(),
                 self.app.show_run(run_id),
             ),
-            on_error=lambda msg, tech: self.app.show_error(
-                "Ändringen kunde inte startas", msg, tech
+            on_error=lambda msg, tech: (
+                self._set_busy(False),
+                self.app.show_error("Ändringen kunde inte startas", msg, tech),
             ),
         )
