@@ -543,6 +543,75 @@ class ProjectChangeTests(ServicesTestBase):
         self.assertTrue(inherited, "no inherited criteria recorded")
         self.assertIn(run_id, inherited[0]["evidence_refs"])
 
+    def test_replan_of_blocked_change_run_targets_the_change(self):
+        """Autonomous replanning of a blocked change run plans the owner's
+
+        change (not the whole frozen contract) and passes the change text to
+        the planner."""
+
+        services = self.make_services()
+        runtime, run_id, target = self.awaiting_result_run("proj-change-replan")
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        execution_seed = services._execution()
+        change = execution_seed.create_change_run_from_package(
+            workspace=target,
+            actor_label=self.actor,
+            change_text="Mätområdet ska hittas automatiskt.",
+        )
+        change_id = change["run-id"]
+
+        seen_packages = []
+
+        def replan_planner(adapter, role, package):
+            seen_packages.append(package)
+            return adapter._result(role, package, VALID_CHANGE_PLAN)
+
+        holder = {"path": str(target)}
+        adapters = {
+            engine: ScriptedEngine(
+                engine,
+                holder,
+                behaviors=(
+                    {"PLANNING": replan_planner} if engine == "claude" else None
+                ),
+            )
+            for engine in ("claude", "codex", "grok")
+        }
+        from kim_os.execution import ExecutionRuntime
+
+        execution = ExecutionRuntime(paths=services.paths, adapters=adapters)
+        execution.plan_change(change_id)
+
+        # Simulate a scope-violation block on the planned work package.
+        run = execution.run_store.get(change_id)
+        wp_id = next(iter(run["work-packages"]))
+        run["work-packages"][wp_id]["state"] = "BLOCKED"
+        run["work-packages"][wp_id]["blocker"] = {
+            "blocker-reason": "SCOPE_VIOLATION",
+            "detail": {"paths": ["outputs/analys.json"]},
+            "resolution-condition": "OWNER_DECISION_REQUIRED",
+        }
+        run["current-state"] = "BLOCKED"
+        run["blocker"] = {
+            "blocker-reason": "WORK_PACKAGES_BLOCKED_OR_FAILED",
+            "resolution-condition": "OWNER_DECISION_REQUIRED",
+        }
+        execution.run_store.save_projection(run)
+
+        seen_packages.clear()
+        new_records = execution.replan_blocked(change_id)
+        self.assertTrue(new_records)
+        replan_package = seen_packages[-1]
+        self.assertEqual("OWNER_RESULT_CHANGE", replan_package.get("planning-mode"))
+        self.assertIn("automatiskt", replan_package.get("owner-change-request", ""))
+        self.assertEqual(
+            [], replan_package["replan-context"]["remaining-mandatory-criteria"]
+        )
+        outcome = execution.execute(change_id)
+        self.assertEqual(
+            "AWAITING_OWNER_RESULT_TEST", outcome["run"]["current-state"]
+        )
+
     def test_change_run_requires_package_and_text(self):
         services = self.make_services()
         empty = self.base / "no-package"

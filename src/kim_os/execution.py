@@ -335,6 +335,65 @@ class ExecutionRuntime:
         )
         return self.run_store.get(run_id)
 
+    def amend_change_request(
+        self, run_id: str, actor_label: str, change_text: str
+    ) -> dict[str, Any]:
+        """Owner extends the change mandate of a blocked change run.
+
+        The amended text becomes the newest immutable human input; the next
+        autonomous replanning plans against it. No state transition happens
+        here — the run stays BLOCKED until replanned."""
+
+        text = (change_text or "").strip()
+        if not text:
+            raise ValueError("En ändringsbegäran kräver text")
+        run = self._get_run(run_id)
+        if run["current-state"] != "BLOCKED":
+            raise InvalidTransitionError(
+                "Amending a change request requires a BLOCKED execution run"
+            )
+        if self._latest_change_input(run_id) is None:
+            raise InvalidTransitionError("Run has no owner change request to amend")
+        input_record = {
+            "input-id": new_id("input"),
+            "run-id": run_id,
+            "captured-at": utc_now(),
+            "kind": "OWNER_RESULT_CHANGE_REQUEST",
+            "content": text,
+            "content-hash": hash_text(text),
+            "actor-label": actor_label,
+        }
+        self.run_store.save_human_input(run_id, input_record)
+        self._emit(
+            run,
+            "CHANGE_REQUESTED",
+            actor={"type": "owner", "id": hash_text(actor_label)[:16]},
+            payload={
+                "input-id": input_record["input-id"],
+                "amends-blocked-change-run": True,
+                "notice": "Contract stays frozen; scope changes need a new revision",
+            },
+        )
+        return input_record
+
+    def _latest_change_input(self, run_id: str) -> dict[str, Any] | None:
+        """The newest recorded owner change request for a run, if any."""
+
+        inputs_dir = self.paths.run(run_id) / "inputs"
+        latest: dict[str, Any] | None = None
+        for path in sorted(inputs_dir.glob("*.json")):
+            try:
+                record = self.run_store.get_human_input(run_id, path.stem)
+            except Exception:
+                continue
+            if record.get("kind") != "OWNER_RESULT_CHANGE_REQUEST":
+                continue
+            if latest is None or str(record.get("captured-at", "")) > str(
+                latest.get("captured-at", "")
+            ):
+                latest = record
+        return latest
+
     def _inherited_criteria(self, run: dict[str, Any]) -> dict[str, tuple[str, str, str]]:
         """Criteria verified by an owner-accepted prior run of this workspace.
 
@@ -792,13 +851,20 @@ class ExecutionRuntime:
         parked_ids = {
             entry.get("criterion_id") for entry in run.get("parked-criteria", [])
         }
-        remaining_mandatory = [
-            item["criterion_id"]
-            for item in contract["payload"]["acceptance_criteria"]
-            if item.get("severity") == "MANDATORY"
-            and item["criterion_id"] not in covered_by_verified
-            and item["criterion_id"] not in parked_ids
-        ]
+        # A change run's mandate is the owner's change, not re-earning the
+        # whole frozen contract: inherited criteria are settled at verification
+        # through the prior owner-accepted receipt.
+        change_input = self._latest_change_input(run_id)
+        if change_input is not None:
+            remaining_mandatory: list[str] = []
+        else:
+            remaining_mandatory = [
+                item["criterion_id"]
+                for item in contract["payload"]["acceptance_criteria"]
+                if item.get("severity") == "MANDATORY"
+                and item["criterion_id"] not in covered_by_verified
+                and item["criterion_id"] not in parked_ids
+            ]
         decision = self.router.route(role="PLANNING")
         package = {
             "context-package-id": new_id("ctx"),
@@ -846,23 +912,39 @@ class ExecutionRuntime:
             "constraints": {
                 "allowed-path-rule": "workspace-relative globs only",
                 "forbidden-paths": DEFAULT_WP_FORBIDDEN_PATHS,
-                "max-work-packages": 12,
+                "max-work-packages": 6 if change_input is not None else 12,
             },
         }
+        if change_input is not None:
+            package["planning-mode"] = "OWNER_RESULT_CHANGE"
+            package["owner-change-request"] = change_input["content"]
         package["package-hash"] = hash_json(package)
+        instruction = (
+            "The previous plan blocked on the evidence in replan-context. "
+            "Produce a corrected plan covering ONLY the remaining work: do "
+            "not repeat already-verified work packages; every verification "
+            "command must be runnable inside its own work package's allowed "
+            "paths; every remaining mandatory criterion must be covered or, "
+            "only when physically unverifiable, listed in owner_parked_criteria. "
+            "The frozen acceptance criteria may never be weakened."
+        )
+        if change_input is not None:
+            instruction = (
+                "The previous plan for the owner's change request (quoted in "
+                "owner-change-request) blocked on the evidence in "
+                "replan-context. Produce a corrected plan that implements ONLY "
+                "that change. Study the blocker evidence: give every work "
+                "package allowed paths wide enough for everything its work and "
+                "verification commands legitimately write at runtime (for "
+                "example application output folders), while never touching the "
+                "forbidden paths. The frozen acceptance criteria may never be "
+                "weakened."
+            )
         result = decision.adapter.invoke(
             role=decision.adapter_role,
             context_package=package,
             output_schema=EXECUTION_PLAN_SCHEMA,
-            instruction=(
-                "The previous plan blocked on the evidence in replan-context. "
-                "Produce a corrected plan covering ONLY the remaining work: do "
-                "not repeat already-verified work packages; every verification "
-                "command must be runnable inside its own work package's allowed "
-                "paths; every remaining mandatory criterion must be covered or, "
-                "only when physically unverifiable, listed in owner_parked_criteria. "
-                "The frozen acceptance criteria may never be weakened."
-            ),
+            instruction=instruction,
         )
         if not result.ok or not result.normalized:
             raise InvalidTransitionError(
