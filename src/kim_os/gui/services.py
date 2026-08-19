@@ -263,6 +263,22 @@ class CommandCenter:
 
     # ------------------------------------------- bootstrap owner flow
 
+    def classify_workspace(self, workspace: str) -> str:
+        """MISSING | EMPTY | EXISTING | KIM_PROJECT — drives the new-project
+
+        form's continue-on-existing flow."""
+
+        target = Path(str(workspace)).resolve(strict=False)
+        if not target.exists():
+            return "MISSING"
+        if not target.is_dir():
+            return "EXISTING"
+        if (target / "KIM-BOOTSTRAP").exists():
+            return "KIM_PROJECT"
+        if any(target.iterdir()):
+            return "EXISTING"
+        return "EMPTY"
+
     def start_understanding(
         self,
         *,
@@ -270,6 +286,7 @@ class CommandCenter:
         workspace: str,
         constraints_text: str,
         actor: str,
+        existing_project: bool = False,
         progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not purpose.strip():
@@ -290,6 +307,7 @@ class CommandCenter:
                     {
                         "project-purpose": purpose,
                         "requested-workspace": workspace,
+                        "existing-project": existing_project,
                         "constraints-raw": constraints_text,
                         "constraints": constraints,
                         "constraints-derived": {

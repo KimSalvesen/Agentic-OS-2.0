@@ -40,7 +40,13 @@ class ProjectBootstrapSkill:
         self.source_repo = source_repo.resolve(strict=False)
         self.state_root = state_root.resolve(strict=False)
 
-    def validate_workspace(self, target: Path, *, allow_owned_resume: bool = False) -> Path:
+    def validate_workspace(
+        self,
+        target: Path,
+        *,
+        allow_owned_resume: bool = False,
+        existing_project: bool = False,
+    ) -> Path:
         target = target.resolve(strict=False)
         if target == target.anchor or str(target) == target.anchor:
             raise WorkspaceBoundaryError("A filesystem root cannot be a project workspace")
@@ -54,13 +60,68 @@ class ProjectBootstrapSkill:
             )
         if target.exists() and not target.is_dir():
             raise WorkspaceBoundaryError("The selected project workspace is not a directory")
+        if existing_project:
+            # Continue-on-existing: the folder must already hold a project, and
+            # it must not already be KIM OS-managed (that is a resume, not an
+            # onboarding). The bootstrap only ever adds KIM-BOOTSTRAP/.
+            if not target.is_dir() or not any(target.iterdir()):
+                raise WorkspaceBoundaryError(
+                    "Fortsätt-på-existerande kräver en befintlig mapp med innehåll"
+                )
+            if (target / self.package_name).exists() and not allow_owned_resume:
+                raise ExistingProjectError(
+                    "Mappen är redan ett KIM OS-projekt (KIM-BOOTSTRAP finns). "
+                    "Öppna det under Projekt i stället."
+                )
+            return target
         if target.exists() and any(target.iterdir()):
             if allow_owned_resume and self._looks_owned(target):
                 return target
             raise ExistingProjectError(
-                "Target is non-empty. Existing-project workflow is not implemented in EXPERIMENTAL v0.1."
+                "Mappen innehåller redan filer. Välj 'Fortsätt på existerande "
+                "projekt' för att arbeta vidare i den."
             )
         return target
+
+    def workspace_inventory(self, target: Path, *, max_top_entries: int = 200) -> dict[str, Any]:
+        """Bounded read-only inventory of an existing project for UNDERSTANDING.
+
+        Top-level names, rough size, and a README excerpt — enough for the
+        engine to ground the contract in what actually exists, without ever
+        shipping the whole tree."""
+
+        target = target.resolve(strict=False)
+        top_level = []
+        for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            top_level.append(
+                {"name": item.name, "type": "dir" if item.is_dir() else "file"}
+            )
+            if len(top_level) >= max_top_entries:
+                break
+        file_count = 0
+        ignored = {".git", "__pycache__", "node_modules", ".venv", ".pytest_cache"}
+        for root, dirnames, filenames in os.walk(target):
+            dirnames[:] = [name for name in dirnames if name not in ignored]
+            file_count += len(filenames)
+            if file_count > 20000:
+                break
+        readme_excerpt = ""
+        for candidate in ("README.md", "README.txt", "README.rst", "readme.md"):
+            readme = target / candidate
+            if readme.is_file():
+                try:
+                    readme_excerpt = readme.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[:2000]
+                except OSError:
+                    readme_excerpt = ""
+                break
+        return {
+            "top-level": top_level,
+            "file-count": file_count,
+            "readme-excerpt": readme_excerpt,
+            "collected-at": utc_now(),
+        }
 
     def _looks_owned(self, target: Path) -> bool:
         allowed = {self.package_name, ".git"}
@@ -196,14 +257,20 @@ class ProjectBootstrapSkill:
         approval: dict[str, Any],
         git_init: bool,
         allow_owned_resume: bool = False,
+        existing_project: bool = False,
     ) -> dict[str, Any]:
         target = self.validate_workspace(
-            Path(run["project-workspace"]), allow_owned_resume=allow_owned_resume
+            Path(run["project-workspace"]),
+            allow_owned_resume=allow_owned_resume,
+            existing_project=existing_project,
         )
         outputs = self.build_outputs(run, contract, approval)
 
-        if target.exists() and self._looks_owned(target):
-            package_dir = target / self.package_name
+        package_dir = target / self.package_name
+        resumable = target.exists() and (
+            self._looks_owned(target) or (existing_project and package_dir.exists())
+        )
+        if resumable:
             expected = self._manifest_for_existing(package_dir)
             if expected is None:
                 raise ExistingProjectError("Owned resume package is incomplete or has invalid hashes")

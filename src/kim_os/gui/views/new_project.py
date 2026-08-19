@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
@@ -159,16 +160,47 @@ class NewProjectView(QWidget):
             )
             return
         services = self.app.services
+
+        # Non-empty folders are real projects: offer continue-on-existing
+        # instead of refusing after the fact.
+        existing_project = False
+        kind = services.classify_workspace(workspace)
+        if kind == "KIM_PROJECT":
+            self.app.show_error(
+                "Redan ett KIM OS-projekt",
+                "Mappen innehåller redan KIM-BOOTSTRAP och hanteras under "
+                "Projekt. Öppna projektet där för att fortsätta eller begära "
+                "ändringar.",
+            )
+            self.app.show_project(str(Path(workspace).resolve(strict=False)))
+            return
+        if kind == "EXISTING":
+            if not self.app.confirm(
+                "Fortsätta på existerande projekt?",
+                "Mappen innehåller redan filer.\n\n"
+                "KIM OS analyserar det befintliga innehållet och lägger bara "
+                "till dokumentmappen KIM-BOOTSTRAP. Befintliga filer ändras "
+                "först efter ditt GODKÄNN OCH KÖR, och bara inom projektroten.\n\n"
+                "Fortsätta på det existerande projektet?",
+            ):
+                return
+            existing_project = True
+
         actor = services.actor_label()
         self._set_busy(True)
         self.activity_engine.setText("")
-        self.activity_last.setText("Skapar immutable intent och startar separat UNDERSTANDING-context …")
+        self.activity_last.setText(
+            "Läser in det existerande projektet och startar UNDERSTANDING …"
+            if existing_project
+            else "Skapar immutable intent och startar separat UNDERSTANDING-context …"
+        )
         self.app.invoker.run(
             lambda emit: services.start_understanding(
                 purpose=purpose,
                 workspace=workspace,
                 constraints_text=constraints,
                 actor=actor,
+                existing_project=existing_project,
                 progress=emit,
             ),
             on_done=self._done,

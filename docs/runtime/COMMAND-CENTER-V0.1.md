@@ -38,6 +38,13 @@ ren observability) samt `config/gui.json` (tema, ofarliga preferenser).
 1. **Nytt projekt** — multiline-beskrivning (ingen KLAR-rad), folder picker,
    valfria begränsningar → `ANALYSERA PROJEKT` → UNDERSTANDING med
    live-aktivitet (fas, motor, elapsed; ingen påhittad procent).
+   **Existerande projekt:** väljs en mapp som redan innehåller filer frågar
+   Command Center om du vill fortsätta på det existerande projektet. En
+   read-only-inventering (toppnivå, filantal, README-utdrag) registreras i
+   det immutable intentet så UNDERSTANDING grundar kontraktet i det som
+   finns. Bootstrap lägger bara till KIM-BOOTSTRAP/; befintliga filer ändras
+   först av den godkända autonoma exekveringen, inom projektroten. En mapp
+   som redan har KIM-BOOTSTRAP hänvisas till Projekt-vyn.
 2. **Förståelsekontrakt** — grafiska sektioner, blockerande frågor separat,
    contract hash bakom "Visa tekniska detaljer".
 3. **GODKÄNN OCH KÖR** — den enda ägargaten. Med inställningen

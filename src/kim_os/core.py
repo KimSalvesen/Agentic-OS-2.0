@@ -250,12 +250,18 @@ class KimRuntime:
         if missing:
             raise ValueError(f"Missing intent fields: {', '.join(missing)}")
         workspace = normalize_path(str(intent_content["requested-workspace"]))
-        self.skill.validate_workspace(workspace)
+        existing_project = bool(intent_content.get("existing-project"))
+        self.skill.validate_workspace(workspace, existing_project=existing_project)
         intent_id = new_id("intent")
         run_id = new_id("run")
         skill = self.skill_registry.get("project.bootstrap.v1")
         content = deepcopy(intent_content)
         content["normalized-workspace"] = str(workspace)
+        content["existing-project"] = existing_project
+        if existing_project:
+            # Read-only inventory of what already exists, recorded in the
+            # immutable intent so UNDERSTANDING grounds the contract in it.
+            content["workspace-inventory"] = self.skill.workspace_inventory(workspace)
         content.setdefault("project-name", workspace.name)
         content.setdefault("known-constraints", content.get("constraints", []))
         content.setdefault("risk-level", "STANDARD")
@@ -290,6 +296,7 @@ class KimRuntime:
             "current-state": "DRAFT",
             "project-name": content["project-name"],
             "project-workspace": str(workspace),
+            "existing-project": existing_project,
             "engine": self.engine_id,
             "contract-revision-id": None,
             "approved-contract-revision-id": None,
@@ -803,7 +810,10 @@ class KimRuntime:
             raise InvalidTransitionError(
                 "APPROVE_AND_RUN is refused while blocking decisive questions remain"
             )
-        target = self.skill.validate_workspace(Path(run["project-workspace"]))
+        target = self.skill.validate_workspace(
+            Path(run["project-workspace"]),
+            existing_project=bool(run.get("existing-project")),
+        )
         normalized_target = str(target)
         if contract["payload"].get("workspace_root") != normalized_target:
             raise InvalidTransitionError(
@@ -1086,7 +1096,10 @@ class KimRuntime:
         run = self.run_store.get(run_id)
         if run["current-state"] != "APPROVED":
             raise InvalidTransitionError("Workspace confirmation requires APPROVED state")
-        target = self.skill.validate_workspace(Path(run["project-workspace"]))
+        target = self.skill.validate_workspace(
+            Path(run["project-workspace"]),
+            existing_project=bool(run.get("existing-project")),
+        )
         contract = self.run_store.get_contract(run_id, run["approved-contract-revision-id"])
         approval = self._approval_for_run(run)
         intent = self.run_store.get_intent(run_id)
@@ -1661,6 +1674,7 @@ class KimRuntime:
                 approval=approval,
                 git_init=bool(run.get("git-init-confirmed")),
                 allow_owned_resume=allow_owned_resume,
+                existing_project=bool(run.get("existing-project")),
             )
         except (ExistingProjectError, WorkspaceBoundaryError) as exc:
             blocker = {

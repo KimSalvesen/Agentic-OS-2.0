@@ -383,6 +383,109 @@ class DefaultsTests(ServicesTestBase):
             services.update_settings({"allow-push": True})
 
 
+class ExistingProjectTests(ServicesTestBase):
+    def _existing_workspace(self, name: str) -> Path:
+        workspace = self.base / "existing" / name
+        (workspace / "src").mkdir(parents=True)
+        (workspace / "src" / "main.py").write_text(
+            "print('befintlig kod')\n", encoding="utf-8"
+        )
+        (workspace / "README.md").write_text(
+            "# Befintligt projekt\nDetta fanns redan.\n", encoding="utf-8"
+        )
+        return workspace
+
+    def test_classify_workspace(self):
+        services = self.make_services()
+        self.assertEqual(
+            "MISSING", services.classify_workspace(str(self.base / "ghost"))
+        )
+        empty = self.base / "empty"
+        empty.mkdir()
+        self.assertEqual("EMPTY", services.classify_workspace(str(empty)))
+        existing = self._existing_workspace("classify")
+        self.assertEqual("EXISTING", services.classify_workspace(str(existing)))
+        (existing / "KIM-BOOTSTRAP").mkdir()
+        self.assertEqual("KIM_PROJECT", services.classify_workspace(str(existing)))
+
+    def test_nonempty_folder_still_refused_without_existing_flag(self):
+        services = self.make_services()
+        workspace = self._existing_workspace("refuse-implicit")
+        with self.assertRaises(Exception):
+            services.start_understanding(
+                purpose="Fortsätt bygga.",
+                workspace=str(workspace),
+                constraints_text="",
+                actor=self.actor,
+            )
+
+    def test_existing_flag_requires_nonempty_folder(self):
+        services = self.make_services()
+        empty = self.base / "existing-empty"
+        empty.mkdir()
+        with self.assertRaises(Exception):
+            services.start_understanding(
+                purpose="Fortsätt bygga.",
+                workspace=str(empty),
+                constraints_text="",
+                actor=self.actor,
+                existing_project=True,
+            )
+
+    def test_existing_kim_project_refused_for_onboarding(self):
+        services = self.make_services()
+        workspace = self._existing_workspace("already-kim")
+        (workspace / "KIM-BOOTSTRAP").mkdir()
+        with self.assertRaises(Exception):
+            services.start_understanding(
+                purpose="Fortsätt bygga.",
+                workspace=str(workspace),
+                constraints_text="",
+                actor=self.actor,
+                existing_project=True,
+            )
+
+    def test_existing_project_bootstrap_preserves_files_and_adds_package(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        workspace = self._existing_workspace("continue")
+        original = (workspace / "src" / "main.py").read_text(encoding="utf-8")
+        contract = services.start_understanding(
+            purpose="Fortsätt bygga på det existerande projektet.",
+            workspace=str(workspace),
+            constraints_text="offline",
+            actor=self.actor,
+            existing_project=True,
+        )
+        run_id = contract["run-id"]
+        intent = services.run_store.get_intent(run_id)
+        self.assertTrue(intent["content"]["existing-project"])
+        inventory = intent["content"]["workspace-inventory"]
+        self.assertGreaterEqual(inventory["file-count"], 2)
+        self.assertIn("Befintligt projekt", inventory["readme-excerpt"])
+        top_names = {item["name"] for item in inventory["top-level"]}
+        self.assertIn("src", top_names)
+
+        spawned = []
+        with mock.patch.object(
+            CommandCenter,
+            "_spawn_runner_locked",
+            lambda self, rid: spawned.append(rid) or 4714,
+        ):
+            outcome = services.approve_and_run(run_id, self.actor)
+        self.assertEqual("PASS", outcome["receipt"]["verification-result"])
+        # Existing files untouched; only KIM-BOOTSTRAP added.
+        self.assertEqual(
+            original, (workspace / "src" / "main.py").read_text(encoding="utf-8")
+        )
+        self.assertTrue((workspace / "KIM-BOOTSTRAP" / "bootstrap-manifest.json").is_file())
+        # The autonomous chain continues into an execution run for the folder.
+        self.assertIsNotNone(outcome["execution-run-id"])
+        self.assertEqual([outcome["execution-run-id"]], spawned)
+        execution_run = services.run_store.get(outcome["execution-run-id"])
+        self.assertEqual(str(workspace.resolve()), execution_run["project-workspace"])
+
+
 class ApproveFlowTests(ServicesTestBase):
     def test_approve_without_autonomous_setting_stops_after_bootstrap(self):
         services = self.make_services()

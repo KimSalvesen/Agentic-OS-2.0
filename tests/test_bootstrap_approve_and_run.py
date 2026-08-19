@@ -337,7 +337,7 @@ class BootstrapApproveAndRunTests(unittest.TestCase):
         (target / "existing.txt").write_text("preserve", encoding="utf-8")
         with self.assertRaises(ExistingProjectError) as raised:
             runtime.approve_and_run(contract["run-id"], "test-owner")
-        self.assertIn("existing-project", str(raised.exception).casefold())
+        self.assertIn("existerande projekt", str(raised.exception).casefold())
         self.assertEqual([], runtime.approval_store.list_actions(contract["run-id"]))
 
     def test_approve_and_run_is_one_bound_owner_gate_and_executes_without_more_input(self):

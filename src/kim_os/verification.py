@@ -49,6 +49,7 @@ class BootstrapVerifier:
         execution_envelope: dict[str, Any],
         approval_records: list[dict[str, Any]],
         event_chain: dict[str, Any] | None,
+        intent: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         workspace = Path(run["project-workspace"]).resolve(strict=False)
         package = workspace / ProjectBootstrapSkill.package_name
@@ -223,6 +224,17 @@ class BootstrapVerifier:
 
         root_names = {item.name for item in workspace.iterdir()}
         allowed_root = {ProjectBootstrapSkill.package_name, ".git"}
+        if (intent or {}).get("content", {}).get("existing-project"):
+            # Continue-on-existing: everything recorded in the immutable
+            # intent's workspace inventory is declared pre-existing content.
+            # The criterion still holds — the bootstrap itself may add
+            # nothing at the root beyond the package.
+            inventory = intent["content"].get("workspace-inventory", {})
+            allowed_root |= {
+                str(entry.get("name"))
+                for entry in inventory.get("top-level", [])
+                if entry.get("name")
+            }
         forbidden_absent = root_names <= allowed_root and actual_files == expected_files
         results.append(
             self._criterion(
@@ -445,6 +457,7 @@ class BootstrapVerifier:
             execution_envelope=execution_envelope,
             approval_records=approval_records,
             event_chain=event_chain,
+            intent=intent,
         )
         artifact_inputs = [
             {
