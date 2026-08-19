@@ -67,6 +67,15 @@ ren observability) samt `config/gui.json` (tema, ofarliga preferenser).
 - STOP från GUI:t går via `ExecutionRuntime.stop`; runnern ser flaggan i
   run-projektionen och avbryter säkert.
 
+## Kända begränsningar (v0.1)
+
+- Bootstrap-fasen (UNDERSTANDING och bootstrap-verifiering via Codex) körs i
+  en arbetstråd i GUI-processen, precis som i CLI:t. Stängs fönstret mitt i
+  varnas ägaren och körningen kan återupptas från Väntande beslut. Den
+  autonoma exekveringen körs alltid i den fristående runnern.
+- En korrupt run.json utesluts tyst ur listorna (fail-closed läsning);
+  händelseloggen visar däremot ett tydligt fel om ledgern inte kan läsas.
+
 ## Felsökning
 
 - **"Codex kunde inte startas" / motor EJ TILLGÄNGLIG** — kör
