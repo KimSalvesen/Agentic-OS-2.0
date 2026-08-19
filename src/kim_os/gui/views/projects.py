@@ -105,9 +105,12 @@ class ProjectDetailView(QWidget):
         actions = hbox(spacing=10)
         self.open_latest = QPushButton("ÖPPNA SENASTE KÖRNING")
         self.open_latest.setObjectName("Primary")
+        self.request_change = QPushButton("BEGÄR ÄNDRING")
+        self.request_change.setObjectName("Success")
         self.open_app = QPushButton("STARTA PROGRAMMET")
         self.open_folder = QPushButton("ÖPPNA PROJEKTMAPP")
         actions.addWidget(self.open_latest)
+        actions.addWidget(self.request_change)
         actions.addWidget(self.open_app)
         actions.addWidget(self.open_folder)
         actions.addStretch(1)
@@ -140,6 +143,7 @@ class ProjectDetailView(QWidget):
         box.addStretch(1)
 
         self.open_latest.clicked.connect(self._open_latest)
+        self.request_change.clicked.connect(self._request_change)
         self.open_app.clicked.connect(self._open_app)
         self.open_folder.clicked.connect(self._open_folder)
         self.archive_project.clicked.connect(self._archive_project)
@@ -173,6 +177,13 @@ class ProjectDetailView(QWidget):
                 {"project-workspace": project.workspace}
             )
         self.open_app.setVisible(bool(launcher))
+        # Change requests on a completed project need its frozen contract on
+        # disk and no run that is still active.
+        has_package = (
+            self.app.services.classify_workspace(project.workspace) == "KIM_PROJECT"
+        )
+        any_active = any(run.is_active for run in project.runs)
+        self.request_change.setVisible(has_package and not any_active)
 
         while self.history_box.count():
             item = self.history_box.takeAt(0)
@@ -220,6 +231,37 @@ class ProjectDetailView(QWidget):
             self.app.services.open_folder(self._project.workspace)
         except Exception as exc:
             self.app.show_error("Mappen kunde inte öppnas", str(exc))
+
+    def _request_change(self) -> None:
+        if not self._project:
+            return
+        from .contract import ChangeDialog
+        from PySide6.QtWidgets import QDialog
+
+        dialog = ChangeDialog(self, "Vad vill du ändra i projektet?")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        change_text = dialog.change_text()
+        if not change_text.strip():
+            self.app.show_error("Ändringstext krävs", "Skriv vad du vill ändra.")
+            return
+        project = self._project
+        services = self.app.services
+        self.app.invoker.run(
+            lambda: services.request_project_change(
+                project.workspace, services.actor_label(), change_text
+            ),
+            on_done=lambda run: (
+                self.app.toast(
+                    "Ändringen är registrerad — KIM OS planerar och bygger autonomt."
+                ),
+                self.app.refresh_now(),
+                self.app.show_run(run["run-id"]),
+            ),
+            on_error=lambda msg, tech: self.app.show_error(
+                "Ändringen kunde inte startas", msg, tech
+            ),
+        )
 
     def _archive_project(self) -> None:
         if not self._project:

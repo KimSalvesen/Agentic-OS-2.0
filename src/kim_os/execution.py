@@ -293,6 +293,99 @@ class ExecutionRuntime:
             },
         )
 
+    def create_change_run_from_package(
+        self, *, workspace: Path, actor_label: str, change_text: str
+    ) -> dict[str, Any]:
+        """Owner change on a completed project: a fresh execution run over the
+
+        same frozen contract, planned from the owner's change text. Criteria
+        already verified and owner-accepted in the prior COMPLETE run inherit
+        through its receipt; the change run re-verifies only its change."""
+
+        text = (change_text or "").strip()
+        if not text:
+            raise ValueError("En ändringsbegäran kräver text")
+        run = self.create_execution_run_from_package(
+            workspace=workspace, actor_label=actor_label
+        )
+        run_id = run["run-id"]
+        input_record = {
+            "input-id": new_id("input"),
+            "run-id": run_id,
+            "captured-at": utc_now(),
+            "kind": "OWNER_RESULT_CHANGE_REQUEST",
+            "content": text,
+            "content-hash": hash_text(text),
+            "actor-label": actor_label,
+        }
+        self.run_store.save_human_input(run_id, input_record)
+        run = self.run_store.get(run_id)
+        run["pending-change-input-id"] = input_record["input-id"]
+        run["next-action"] = "PLAN_EXECUTION_CHANGE"
+        self._emit(
+            run,
+            "CHANGE_REQUESTED",
+            actor={"type": "owner", "id": hash_text(actor_label)[:16]},
+            payload={
+                "input-id": input_record["input-id"],
+                "target-state": "PLANNED",
+                "notice": "Contract stays frozen; scope changes need a new revision",
+            },
+            to_state="PLANNED",
+        )
+        return self.run_store.get(run_id)
+
+    def _inherited_criteria(self, run: dict[str, Any]) -> dict[str, tuple[str, str, str]]:
+        """Criteria verified by an owner-accepted prior run of this workspace.
+
+        Only COMPLETE runs under the same frozen source contract count, and
+        every inheritance binds to that run's receipt id."""
+
+        try:
+            contract = self.run_store.get_contract(
+                run["run-id"], run["approved-contract-revision-id"]
+            )
+            source_hash = contract.get("source-contract-hash")
+            if not source_hash:
+                return {}
+            workspace = str(run.get("project-workspace", ""))
+            inherited: dict[str, tuple[str, str, str]] = {}
+            for prior in self.run_store.list():
+                if (
+                    prior.get("run-id") == run["run-id"]
+                    or prior.get("skill-id") != self.skill_id
+                    or prior.get("current-state") != "COMPLETE"
+                    or str(prior.get("project-workspace", "")) != workspace
+                ):
+                    continue
+                try:
+                    prior_contract = self.run_store.get_contract(
+                        prior["run-id"], prior.get("approved-contract-revision-id")
+                    )
+                except Exception:
+                    continue
+                if prior_contract.get("source-contract-hash") != source_hash:
+                    continue
+                receipt = self.receipt_store.latest(prior["run-id"])
+                if not receipt or receipt.get("verification-result") != "PASS":
+                    continue
+                for item in receipt.get("criterion-results", []):
+                    criterion_id = item.get("criterion_id")
+                    status = item.get("result")
+                    if criterion_id and status in {
+                        "PASS",
+                        "PASS_PRIOR_RUN",
+                        "OWNER_EVIDENCE_REQUIRED",
+                    }:
+                        inherited[criterion_id] = (
+                            prior["run-id"],
+                            receipt["receipt-id"],
+                            status,
+                        )
+            return inherited
+        except Exception:
+            return {}
+
     def _create_run(
         self,
         *,
@@ -985,6 +1078,7 @@ class ExecutionRuntime:
             entry.get("criterion_id"): entry.get("reason", "")
             for entry in run.get("parked-criteria", [])
         }
+        inherited = self._inherited_criteria(run)
         criterion_results = []
         result = "PASS"
         for item in mandatory:
@@ -1007,6 +1101,28 @@ class ExecutionRuntime:
                 for record in work_packages
                 if any(c["criterion-id"] == criterion_id for c in record["acceptance-criteria"])
             )
+            if not wp_ok and criterion_id in inherited:
+                # An owner-accepted prior run of the same workspace under the
+                # same frozen source contract already verified this criterion;
+                # a change run re-verifies only its change. The inheritance is
+                # bound to that run's receipt, never assumed.
+                source_run_id, source_receipt_id, prior_status = inherited[criterion_id]
+                criterion_results.append(
+                    {
+                        "criterion_id": criterion_id,
+                        "result": (
+                            "OWNER_EVIDENCE_REQUIRED"
+                            if prior_status == "OWNER_EVIDENCE_REQUIRED"
+                            else "PASS_PRIOR_RUN"
+                        ),
+                        "evidence_refs": [source_run_id, source_receipt_id],
+                        "notes": (
+                            "Verifierad och ägargodkänd i tidigare körning; "
+                            "denna ändringskörning omverifierar endast ändringen."
+                        ),
+                    }
+                )
+                continue
             status = "PASS" if wp_ok and all_verified else ("INCONCLUSIVE" if not wp_ok else "FAIL")
             if status == "FAIL":
                 result = "FAIL"

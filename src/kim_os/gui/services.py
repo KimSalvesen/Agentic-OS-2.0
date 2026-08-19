@@ -420,6 +420,21 @@ class CommandCenter:
             self._spawn_runner_locked(run_id)
             return outcome
 
+    def request_project_change(
+        self, workspace: str, actor: str, change_text: str
+    ) -> dict[str, Any]:
+        """Owner change on a completed project: new execution run over the
+
+        frozen contract in the workspace's KIM-BOOTSTRAP, planned from the
+        change text in the detached runner."""
+
+        with self._action_lock:
+            run = self._execution().create_change_run_from_package(
+                workspace=Path(str(workspace)), actor_label=actor, change_text=change_text
+            )
+            self._spawn_runner_locked(run["run-id"])
+            return run
+
     def resume_execution(self, run_id: str) -> int:
         """Continue an interrupted or planned run in the detached runner."""
 

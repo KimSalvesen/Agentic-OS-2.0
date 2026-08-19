@@ -486,6 +486,79 @@ class ExistingProjectTests(ServicesTestBase):
         self.assertEqual(str(workspace.resolve()), execution_run["project-workspace"])
 
 
+class ProjectChangeTests(ServicesTestBase):
+    def test_change_run_on_completed_project_inherits_verified_criteria(self):
+        """Owner accepts a result, then requests a change on the completed
+
+        project: a fresh run plans only the change, and the prior receipt's
+        verified criteria inherit with binding evidence."""
+
+        from kim_os import exec_runner as runner_module
+        import io
+
+        services = self.make_services()
+        runtime, run_id, target = self.awaiting_result_run("proj-change")
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        self.assertEqual(
+            "COMPLETE", services.run_store.get(run_id)["current-state"]
+        )
+
+        change = services._execution().create_change_run_from_package(
+            workspace=target,
+            actor_label=self.actor,
+            change_text="Mätområdet ska hittas automatiskt.",
+        )
+        self.assertEqual("PLANNED", change["current-state"])
+        self.assertEqual("PLAN_EXECUTION_CHANGE", change["next-action"])
+        stored = services.run_store.get_human_input(
+            change["run-id"], change["pending-change-input-id"]
+        )
+        self.assertIn("automatiskt", stored["content"])
+
+        holder = {"path": str(target)}
+        adapters = {
+            engine: ScriptedEngine(
+                engine,
+                holder,
+                behaviors=(
+                    {"PLANNING": change_planning_behavior} if engine == "claude" else None
+                ),
+            )
+            for engine in ("claude", "codex", "grok")
+        }
+        with mock.patch.object(runner_module, "build_adapters", return_value=adapters):
+            exit_code = runner_module.run_detached(
+                change["run-id"], services.paths, self.repo, io.StringIO()
+            )
+        self.assertEqual(runner_module.EXIT_OK, exit_code)
+        final = services.run_store.get(change["run-id"])
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", final["current-state"])
+        self.assertEqual("PASS", final["verification-status"])
+        receipt = services.receipt_store.latest(change["run-id"])
+        inherited = [
+            item
+            for item in receipt["criterion-results"]
+            if item["result"] == "PASS_PRIOR_RUN"
+        ]
+        self.assertTrue(inherited, "no inherited criteria recorded")
+        self.assertIn(run_id, inherited[0]["evidence_refs"])
+
+    def test_change_run_requires_package_and_text(self):
+        services = self.make_services()
+        empty = self.base / "no-package"
+        empty.mkdir()
+        with self.assertRaises(Exception):
+            services._execution().create_change_run_from_package(
+                workspace=empty, actor_label=self.actor, change_text="Ändra."
+            )
+        _, run_id, target = self.awaiting_result_run("proj-change-guard")
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        with self.assertRaises(ValueError):
+            services._execution().create_change_run_from_package(
+                workspace=target, actor_label=self.actor, change_text="   "
+            )
+
+
 class ApproveFlowTests(ServicesTestBase):
     def test_approve_without_autonomous_setting_stops_after_bootstrap(self):
         services = self.make_services()
