@@ -37,13 +37,24 @@ class _Job(QRunnable):
     def run(self) -> None:  # executes in pool thread
         try:
             if self.pass_progress:
-                result = self.fn(self.signals.progress.emit)
+                result = self.fn(self._safe_progress)
             else:
                 result = self.fn()
         except Exception as exc:
-            self.signals.error.emit(str(exc), traceback.format_exc())
+            self._safe_emit(self.signals.error, str(exc), traceback.format_exc())
         else:
-            self.signals.done.emit(result)
+            self._safe_emit(self.signals.done, result)
+
+    def _safe_progress(self, update: dict) -> None:
+        self._safe_emit(self.signals.progress, update)
+
+    @staticmethod
+    def _safe_emit(signal: Any, *args: Any) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            # The receiver (window) is already gone; nothing to report to.
+            pass
 
 
 class Invoker(QObject):

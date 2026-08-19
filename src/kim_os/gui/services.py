@@ -272,7 +272,7 @@ class CommandCenter:
                         "actor-label": actor,
                         "project-name": Path(workspace).name,
                         "risk-level": "STANDARD",
-                        "desired-engine": self.settings.load()["default-engine"],
+                        "desired-engine": runtime.engine_id,
                         "technical-environment": "Inte angiven",
                         "additional-context": "",
                     }

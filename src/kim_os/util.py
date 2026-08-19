@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,8 +52,22 @@ def hash_file(path: Path) -> str:
 
 
 def read_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        data = json.load(handle)
+    """Read one JSON object. A concurrent atomic replace of the same file can
+
+    surface as a transient Windows sharing violation; readers retry briefly
+    and then see either the old or the new complete document, never a mix."""
+
+    last_error: PermissionError | None = None
+    for attempt in range(20):
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            break
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.025)
+    else:
+        raise last_error  # type: ignore[misc]
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
@@ -71,7 +86,13 @@ def write_json_immutable(path: Path, value: dict[str, Any]) -> None:
 
 
 def write_json_projection(path: Path, value: dict[str, Any]) -> None:
-    """Atomically replace a mutable projection; immutable facts live elsewhere."""
+    """Atomically replace a mutable projection; immutable facts live elsewhere.
+
+    On Windows, os.replace fails with a sharing violation while an observer
+    (Command Center polling, CLI inspection) holds the destination open for
+    reading. Observation must never corrupt a write, so the replace retries
+    briefly; the temp file keeps the write atomic in every outcome.
+    """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -80,7 +101,19 @@ def write_json_projection(path: Path, value: dict[str, Any]) -> None:
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    last_error: PermissionError | None = None
+    for attempt in range(40):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.025)
+    try:
+        temporary.unlink()
+    except OSError:
+        pass
+    raise last_error  # type: ignore[misc]
 
 
 def normalize_path(raw: str) -> Path:

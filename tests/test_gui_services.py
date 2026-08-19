@@ -1,0 +1,345 @@
+"""Integration tests for the Command Center services layer (no Qt).
+
+Covers canonical reads, owner-action forwarding, launcher validation,
+receipt-integrity surfacing and the runner single-instance guard.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from kim_os.core import KimRuntime  # noqa: E402
+from kim_os.engines.mock import MockAdapter  # noqa: E402
+from kim_os.errors import InvalidTransitionError  # noqa: E402
+from kim_os.gui.services import CommandCenter, RunnerAlreadyActive  # noqa: E402
+from kim_os.util import utc_now, write_json_projection  # noqa: E402
+from kim_os import exec_runner  # noqa: E402
+
+from .test_project_execute import ExecutionRuntimeTestBase, ScriptedEngine  # noqa: E402
+
+
+VALID_CHANGE_PLAN = {
+    "work_packages": [
+        {
+            "goal": "Implementera ägarens ändring",
+            "inputs": [],
+            "allowed_paths": ["**"],
+            "forbidden_paths": [],
+            "acceptance_criteria": [
+                {
+                    "criterion_id": "CHG-001",
+                    "rule": "Ändringen är implementerad",
+                    "verification_command": "",
+                }
+            ],
+            "verification_commands": [],
+            "dependencies": [],
+            "risk": "STANDARD",
+            "engine_requirement": {
+                "role": "EXECUTION",
+                "write": True,
+                "structured_output": True,
+            },
+        }
+    ],
+    "owner_parked_criteria": [],
+}
+
+
+def change_planning_behavior(adapter, role, package):
+    return adapter._result(role, package, VALID_CHANGE_PLAN)
+
+
+class ServicesTestBase(ExecutionRuntimeTestBase):
+    def make_services(self) -> CommandCenter:
+        services = CommandCenter(self.repo, state_root=self.base / "state")
+        services._bootstrap_runtime = KimRuntime.create(
+            self.repo, state_root=self.base / "state", adapter=MockAdapter()
+        )
+        return services
+
+    def awaiting_result_run(self, name, services=None):
+        """Bootstrap + scripted autonomous execution to AWAITING_OWNER_RESULT_TEST."""
+
+        runtime, bootstrap_id, target = self.bootstrap_complete(name)
+        execution, adapters = self.execution_runtime(runtime, target)
+        run = execution.create_execution_run(
+            bootstrap_runtime=runtime, bootstrap_run_id=bootstrap_id, actor_label=self.actor
+        )
+        execution.plan(run["run-id"])
+        execution.execute(run["run-id"])
+        return runtime, run["run-id"], target
+
+
+class SnapshotTests(ServicesTestBase):
+    def test_empty_state_snapshot(self):
+        services = self.make_services()
+        snapshot = services.snapshot()
+        self.assertEqual("READY", snapshot.system_status)
+        self.assertEqual(0, len(snapshot.runs))
+        self.assertEqual(0, len(snapshot.decisions))
+
+    def test_snapshot_shows_awaiting_result(self):
+        services = self.make_services()
+        self.awaiting_result_run("snap-await")
+        snapshot = services.snapshot()
+        self.assertEqual("WAITING_FOR_OWNER", snapshot.system_status)
+        self.assertEqual(1, len(snapshot.results_waiting))
+        self.assertEqual(1, len(snapshot.decisions))
+        self.assertEqual("RESULT_TEST", snapshot.decisions[0].kind)
+
+    def test_run_detail_includes_wps_events_and_receipt(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("snap-detail")
+        detail = services.run_detail(run_id)
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", detail.run.state)
+        self.assertGreater(len(detail.run.work_packages), 0)
+        self.assertGreater(len(detail.events), 5)
+        self.assertIsNotNone(detail.receipt)
+        self.assertEqual("PASS", detail.receipt.result)
+        self.assertIsNotNone(detail.result)
+
+    def test_corrupt_run_projection_does_not_break_snapshot(self):
+        services = self.make_services()
+        self.awaiting_result_run("snap-corrupt")
+        bad_dir = services.paths.runs / "run-corrupt"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "run.json").write_text("{not json", encoding="utf-8")
+        snapshot = services.snapshot()
+        self.assertGreaterEqual(len(snapshot.runs), 1)
+
+
+class LauncherValidationTests(ServicesTestBase):
+    def test_launcher_found_only_at_workspace_root(self):
+        services = self.make_services()
+        workspace = self.base / "launcher-proj"
+        (workspace / "sub").mkdir(parents=True)
+        (workspace / "START-DEMO.cmd").write_text("@echo off\n", encoding="utf-8")
+        (workspace / "sub" / "START-EVIL.cmd").write_text("@echo off\n", encoding="utf-8")
+        raw = {"project-workspace": str(workspace)}
+        found = services.validated_launcher(raw)
+        self.assertIsNotNone(found)
+        self.assertTrue(found.endswith("START-DEMO.cmd"))
+
+    def test_no_launcher_without_start_file(self):
+        services = self.make_services()
+        workspace = self.base / "no-launcher"
+        workspace.mkdir()
+        (workspace / "app.cmd").write_text("@echo off\n", encoding="utf-8")
+        self.assertIsNone(services.validated_launcher({"project-workspace": str(workspace)}))
+
+    def test_no_launcher_for_missing_workspace(self):
+        services = self.make_services()
+        self.assertIsNone(
+            services.validated_launcher({"project-workspace": str(self.base / "ghost")})
+        )
+        self.assertIsNone(services.validated_launcher({}))
+
+    def test_open_launcher_refuses_without_validated_file(self):
+        services = self.make_services()
+        workspace = self.base / "refuse"
+        workspace.mkdir()
+        with self.assertRaises(Exception):
+            services.open_launcher({"project-workspace": str(workspace)})
+
+
+class ReceiptIntegrityTests(ServicesTestBase):
+    def test_tampered_receipt_surfaces_integrity_fail(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("receipt-tamper")
+        receipt_files = sorted(services.paths.receipts.glob(f"{run_id}/*.json"))
+        self.assertTrue(receipt_files)
+        record = json.loads(receipt_files[0].read_text(encoding="utf-8"))
+        record["verification-result"] = "PASS_FORGED"
+        receipt_files[0].write_text(
+            json.dumps(record, ensure_ascii=False), encoding="utf-8"
+        )
+        receipts = services.receipts()
+        forged = [item for item in receipts if item.run_id == run_id]
+        self.assertTrue(forged)
+        self.assertEqual("FAIL", forged[0].integrity)
+
+
+class OwnerActionTests(ServicesTestBase):
+    def test_owner_result_decision_requires_awaiting_state(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("decide-accept")
+        result = services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        self.assertEqual("COMPLETE", result["current-state"])
+        with self.assertRaises(InvalidTransitionError):
+            services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+
+    def test_unknown_decision_is_refused(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("decide-bogus")
+        with self.assertRaises(InvalidTransitionError):
+            services.owner_result_decision(run_id, self.actor, "FORCE_PASS")
+
+    def test_request_result_change_records_input_and_spawns_runner(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("change-flow")
+        spawned = []
+        with mock.patch.object(
+            CommandCenter, "_spawn_runner_locked", lambda self, rid: spawned.append(rid) or 4711
+        ):
+            outcome = services.request_result_change(
+                run_id, self.actor, "Lägg till zoom i kalibreringsvyn."
+            )
+        self.assertEqual([run_id], spawned)
+        run = services.run_store.get(run_id)
+        self.assertEqual("PLANNED", run["current-state"])
+        self.assertEqual("PLAN_EXECUTION_CHANGE", run["next-action"])
+        input_id = run.get("pending-change-input-id")
+        self.assertTrue(input_id)
+        stored = services.run_store.get_human_input(run_id, input_id)
+        self.assertIn("zoom", stored["content"])
+
+    def test_empty_change_text_is_refused(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("change-empty")
+        with self.assertRaises(ValueError):
+            services.request_result_change(run_id, self.actor, "   ")
+        run = services.run_store.get(run_id)
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", run["current-state"])
+
+    def test_plan_change_appends_work_packages_from_owner_text(self):
+        runtime, run_id, target = self.awaiting_result_run("change-plan")
+        execution, adapters = self.execution_runtime(
+            runtime,
+            target,
+            behaviors_by_engine={"claude": {"PLANNING": change_planning_behavior}},
+        )
+        execution.request_result_change(run_id, self.actor, "Bygg ändringen.")
+        before = len(execution.wp_store.list(run_id))
+        outcome = execution.plan_change(run_id)
+        self.assertEqual(1, len(outcome["new-work-packages"]))
+        self.assertEqual(before + 1, len(execution.wp_store.list(run_id)))
+        run = execution.run_store.get(run_id)
+        self.assertEqual("PLANNED", run["current-state"])
+        self.assertEqual("EXECUTE", run["next-action"])
+        final = execution.execute(run_id)
+        self.assertEqual(
+            "AWAITING_OWNER_RESULT_TEST", final["run"]["current-state"]
+        )
+
+    def test_plan_change_fails_closed_to_blocked(self):
+        runtime, run_id, target = self.awaiting_result_run("change-blocked")
+        # Default scripted PLANNING output is invalid as a plan.
+        execution, adapters = self.execution_runtime(runtime, target)
+        execution.request_result_change(run_id, self.actor, "Otydlig ändring.")
+        outcome = execution.plan_change(run_id)
+        run = outcome["run"]
+        self.assertEqual("BLOCKED", run["current-state"])
+        self.assertEqual("CHANGE_PLAN_REJECTED", run["blocker"]["blocker-reason"])
+        self.assertEqual("OWNER_DECISION_REQUIRED", run["next-action"])
+
+
+class RunnerGuardTests(ServicesTestBase):
+    def test_resume_refused_while_runner_active(self):
+        import subprocess
+
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("guard")
+        services.owner_result_decision(run_id, self.actor, "REQUEST_CHANGE")
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            write_json_projection(
+                exec_runner.runner_status_path(services.paths, run_id),
+                {
+                    "run-id": run_id,
+                    "pid": sleeper.pid,
+                    "phase": "EXECUTING",
+                    "heartbeat-at": utc_now(),
+                },
+            )
+            with self.assertRaises(RunnerAlreadyActive):
+                services.resume_execution(run_id)
+        finally:
+            sleeper.kill()
+
+    def test_stale_runner_status_does_not_block_resume(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("guard-stale")
+        services.owner_result_decision(run_id, self.actor, "REQUEST_CHANGE")
+        write_json_projection(
+            exec_runner.runner_status_path(services.paths, run_id),
+            {
+                "run-id": run_id,
+                "pid": 999999999,
+                "phase": "EXECUTING",
+                "heartbeat-at": utc_now(),
+            },
+        )
+        with mock.patch.object(
+            CommandCenter,
+            "_spawn_runner_locked",
+            lambda self, rid: 4712,
+        ) as _:
+            self.assertEqual(4712, services.resume_execution(run_id))
+
+
+class DefaultsTests(ServicesTestBase):
+    def test_first_start_enables_autonomous_default_once(self):
+        services = self.make_services()
+        self.assertFalse(services.settings.path.exists())
+        services.ensure_gui_defaults()
+        self.assertTrue(services.load_settings()["autonomous-execution"])
+        services.update_settings({"autonomous-execution": False})
+        services.ensure_gui_defaults()
+        self.assertFalse(services.load_settings()["autonomous-execution"])
+
+    def test_settings_reject_unknown_keys(self):
+        services = self.make_services()
+        with self.assertRaises(ValueError):
+            services.update_settings({"allow-push": True})
+
+
+class ApproveFlowTests(ServicesTestBase):
+    def test_approve_without_autonomous_setting_stops_after_bootstrap(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": False})
+        runtime = services._bootstrap()
+        target = self.base / "workspaces" / "approve-only"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="offline",
+            actor=self.actor,
+        )
+        outcome = services.approve_and_run(contract["run-id"], self.actor)
+        self.assertEqual("PASS", outcome["receipt"]["verification-result"])
+        self.assertIsNone(outcome["execution-run-id"])
+
+    def test_approve_with_autonomous_creates_execution_run_and_spawns_runner(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        target = self.base / "workspaces" / "approve-auto"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        spawned = []
+        with mock.patch.object(
+            CommandCenter, "_spawn_runner_locked", lambda self, rid: spawned.append(rid) or 4713
+        ):
+            outcome = services.approve_and_run(contract["run-id"], self.actor)
+        self.assertIsNotNone(outcome["execution-run-id"])
+        self.assertEqual([outcome["execution-run-id"]], spawned)
+        run = services.run_store.get(outcome["execution-run-id"])
+        self.assertEqual("APPROVED", run["current-state"])
+        self.assertEqual("project.execute.v1", run["skill-id"])
+
+
+if __name__ == "__main__":
+    unittest.main()

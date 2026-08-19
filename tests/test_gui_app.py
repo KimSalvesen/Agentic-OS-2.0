@@ -1,0 +1,444 @@
+"""UI automation for the Command Center (offscreen Qt platform).
+
+Covers window/navigation, the full GUI E2E with mock engines
+(new project -> understanding -> approval -> autonomous execution ->
+result -> owner decision), blocked rendering, restart reconstruction,
+and negative authority cases. No owner interaction required.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from kim_os.core import KimRuntime  # noqa: E402
+from kim_os.engines.mock import MockAdapter  # noqa: E402
+from kim_os.execution import ExecutionRuntime  # noqa: E402
+from kim_os.gui.app import MainWindow  # noqa: E402
+from kim_os.gui.services import CommandCenter  # noqa: E402
+
+from .test_project_execute import ExecutionRuntimeTestBase, ScriptedEngine  # noqa: E402
+
+
+def _review_fail(adapter, role, package):
+    return adapter._result(
+        role,
+        package,
+        {
+            "result": "FAIL",
+            "findings": [
+                {
+                    "finding_id": "F-1",
+                    "severity": "BLOCKING",
+                    "description": "Scripted blocking finding",
+                }
+            ],
+        },
+    )
+
+
+class GuiTestBase(ExecutionRuntimeTestBase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        self.errors: list[tuple[str, str]] = []
+        self._patches = [
+            mock.patch.object(
+                CommandCenter, "probe_engines", lambda services: services.engine_vms()
+            )
+        ]
+        for patcher in self._patches:
+            patcher.start()
+        self.windows: list[MainWindow] = []
+
+    def tearDown(self):
+        from PySide6.QtCore import QThreadPool
+
+        for window in self.windows:
+            window._timer.stop()
+            window.close()
+        QThreadPool.globalInstance().waitForDone(5000)
+        self.pump(0.3)
+        for window in self.windows:
+            window.deleteLater()
+        self.pump(0.2)
+        for patcher in self._patches:
+            patcher.stop()
+        super().tearDown()
+
+    # ------------------------------------------------------------- utilities
+
+    def pump(self, seconds=0.4, predicate=None):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.qt.processEvents()
+            if predicate is not None and predicate():
+                return True
+            time.sleep(0.01)
+        return predicate() if predicate is not None else True
+
+    def make_services(self) -> CommandCenter:
+        services = CommandCenter(self.repo, state_root=self.base / "state")
+        services._bootstrap_runtime = KimRuntime.create(
+            self.repo, state_root=self.base / "state", adapter=MockAdapter()
+        )
+        return services
+
+    def make_window(self, services: CommandCenter) -> MainWindow:
+        window = MainWindow(services)
+        # Instance-level stubs (never class-level patches on Qt types): modal
+        # dialogs would block the offscreen loop forever.
+        window.show_error = (  # type: ignore[method-assign]
+            lambda title, message, technical="": self.errors.append((title, message))
+        )
+        window.confirm = lambda *args, **kwargs: False  # type: ignore[method-assign]
+        window.show()
+        self.windows.append(window)
+        self.assertTrue(
+            self.pump(6, lambda: window.current_snapshot is not None),
+            "snapshot never loaded",
+        )
+        return window
+
+    def inline_runner(self, services: CommandCenter, behaviors_by_engine=None):
+        """Replace the detached process with a synchronous scripted execution."""
+
+        test = self
+
+        def fake_spawn(cc_self, run_id):
+            raw = cc_self.run_store.get(run_id)
+            holder = {"path": raw["project-workspace"]}
+            behaviors = behaviors_by_engine or {}
+            adapters = {
+                engine: ScriptedEngine(engine, holder, behaviors=behaviors.get(engine))
+                for engine in ("claude", "codex", "grok")
+            }
+            execution = ExecutionRuntime(paths=cc_self.paths, adapters=adapters)
+            resumed = execution.resume(run_id)
+            if resumed["resume-type"] == "PLAN_REQUIRED":
+                execution.plan(run_id)
+                execution.execute(run_id)
+            elif resumed["resume-type"] == "PLAN_CHANGE_REQUIRED":
+                planned = execution.plan_change(run_id)
+                if planned["run"]["current-state"] != "BLOCKED":
+                    execution.execute(run_id)
+            elif resumed["resume-type"] == "EXECUTE":
+                execution.execute(run_id, resumed=True)
+            return 4700
+
+        patcher = mock.patch.object(CommandCenter, "_spawn_runner_locked", fake_spawn)
+        patcher.start()
+        self._patches.append(patcher)
+
+
+class WindowAndNavigationTests(GuiTestBase):
+    def test_window_opens_all_views_and_shows_ready(self):
+        window = self.make_window(self.make_services())
+        self.assertEqual("REDO", window.system_chip.text())
+        for nav_id in (
+            "overview",
+            "new-project",
+            "projects",
+            "runs",
+            "decisions",
+            "results",
+            "engines",
+            "history",
+            "settings",
+        ):
+            window.navigate(nav_id)
+            self.pump(0.05)
+            self.assertIs(window._pages[nav_id], window.stack.currentWidget())
+
+    def test_snapshot_failure_shows_error_not_fabricated_state(self):
+        window = self.make_window(self.make_services())
+        window._snapshot_failed("boom", "trace")
+        self.assertEqual("STATE OTILLGÄNGLIG", window.system_chip.text())
+
+    def test_engines_unavailable_render_without_crash(self):
+        window = self.make_window(self.make_services())
+        window.navigate("engines")
+        self.pump(0.1)
+        engines = window.services.engine_vms()
+        self.assertEqual(3, len(engines))
+        self.assertTrue(all(e.status in {"UNKNOWN", "UNAVAILABLE"} for e in engines))
+
+
+class GuiEndToEndTests(GuiTestBase):
+    def test_full_flow_new_project_to_accepted_result(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        self.inline_runner(services)
+        window = self.make_window(services)
+
+        # --- Nytt projekt: multiline intent utan KLAR-terminator
+        window.navigate("new-project")
+        view = window.view_new_project
+        purpose = "Bygg en liten demonstrator.\n\n- punkt ett\n- punkt två\n"
+        view.purpose.setPlainText(purpose)
+        target = self.base / "workspaces" / "gui-e2e"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        view.workspace.setText(str(target))
+        view.constraints.setPlainText("offline; ingen molntjänst")
+        view.analyze.click()
+        self.assertTrue(
+            self.pump(20, lambda: window.stack.currentWidget() is window.view_contract),
+            "contract view never appeared",
+        )
+
+        # Multiline-intentet bevaras ordagrant i immutable intent.
+        bootstrap_run_id = window.view_contract.run_id
+        intent = services.run_store.get_intent(bootstrap_run_id)
+        self.assertEqual(purpose, intent["content"]["project-purpose"])
+
+        # --- Kontraktet renderas grafiskt
+        self.assertTrue(
+            self.pump(5, lambda: window.view_contract.tech_hash.value_label.text() != "—")
+        )
+        self.assertTrue(window.view_contract.approve.isEnabled())
+
+        # --- GODKÄNN OCH KÖR -> autonom exekvering (inline scripted runner)
+        window.confirm = lambda *args, **kwargs: True
+        window.view_contract.approve.click()
+        self.assertTrue(
+            self.pump(
+                30,
+                lambda: window.stack.currentWidget() is window.view_run_detail,
+            ),
+            "run detail never appeared after approval",
+        )
+        execution_runs = [
+            run
+            for run in services.run_store.list()
+            if run.get("skill-id") == "project.execute.v1"
+        ]
+        self.assertEqual(1, len(execution_runs))
+        run_id = execution_runs[0]["run-id"]
+        self.assertTrue(
+            self.pump(
+                20,
+                lambda: services.run_store.get(run_id)["current-state"]
+                == "AWAITING_OWNER_RESULT_TEST",
+            ),
+            "execution never reached AWAITING_OWNER_RESULT_TEST",
+        )
+
+        # --- Resultatet syns i resultatvyn och kan accepteras
+        window.refresh_now()
+        self.pump(1.5)
+        window.navigate("results")
+        self.pump(0.3)
+        window.show_result(run_id)
+        self.assertTrue(
+            self.pump(
+                5, lambda: window.view_result_detail.accept.isEnabled()
+            ),
+            "result actions never enabled",
+        )
+        window.view_result_detail.accept.click()
+        self.assertTrue(
+            self.pump(
+                10,
+                lambda: services.run_store.get(run_id)["current-state"] == "COMPLETE",
+            ),
+            f"owner acceptance never completed the run; errors={self.errors}",
+        )
+
+        # Efter accept är åtgärderna spärrade (authority, inte GUI-state).
+        window.show_result(run_id)
+        self.pump(1.0)
+        self.assertFalse(window.view_result_detail.accept.isEnabled())
+
+    def test_request_change_from_result_restarts_autonomous_loop(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+
+        valid_change_plan = {
+            "work_packages": [
+                {
+                    "goal": "Implementera ägarens ändring",
+                    "inputs": [],
+                    "allowed_paths": ["**"],
+                    "forbidden_paths": [],
+                    "acceptance_criteria": [
+                        {
+                            "criterion_id": "CHG-001",
+                            "rule": "Ändringen är gjord",
+                            "verification_command": "",
+                        }
+                    ],
+                    "verification_commands": [],
+                    "dependencies": [],
+                    "risk": "STANDARD",
+                    "engine_requirement": {
+                        "role": "EXECUTION",
+                        "write": True,
+                        "structured_output": True,
+                    },
+                }
+            ],
+            "owner_parked_criteria": [],
+        }
+
+        call_count = {"planning": 0}
+
+        def planning(adapter, role, package):
+            call_count["planning"] += 1
+            if package.get("planning-mode") == "OWNER_RESULT_CHANGE":
+                return adapter._result(role, package, valid_change_plan)
+            return adapter._result(role, package, {"result": "not-a-plan"})
+
+        self.inline_runner(
+            services, behaviors_by_engine={"claude": {"PLANNING": planning}}
+        )
+        window = self.make_window(services)
+
+        # Kör fram till AWAITING via godkännandeflödet.
+        runtime = services._bootstrap()
+        target = self.base / "workspaces" / "gui-change"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        outcome = services.approve_and_run(contract["run-id"], self.actor)
+        run_id = outcome["execution-run-id"]
+        self.assertEqual(
+            "AWAITING_OWNER_RESULT_TEST",
+            services.run_store.get(run_id)["current-state"],
+        )
+
+        window.show_result(run_id)
+        self.assertTrue(
+            self.pump(5, lambda: window.view_result_detail.request_change.isEnabled())
+        )
+
+        from PySide6.QtWidgets import QDialog
+
+        with mock.patch(
+            "kim_os.gui.views.results.ChangeDialog"
+        ) as dialog_cls:
+            dialog = dialog_cls.return_value
+            dialog.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.change_text.return_value = "Lägg till zoom i vyn."
+            window.view_result_detail.request_change.click()
+            self.assertTrue(
+                self.pump(
+                    30,
+                    lambda: services.run_store.get(run_id)["current-state"]
+                    == "AWAITING_OWNER_RESULT_TEST"
+                    and len(
+                        [
+                            wp
+                            for wp in services.run_store.get(run_id)[
+                                "work-packages"
+                            ].values()
+                            if wp["state"] == "VERIFIED"
+                        ]
+                    )
+                    >= 2,
+                ),
+                f"change request never produced a new verified work package; "
+                f"errors={self.errors}; "
+                f"state={services.run_store.get(run_id)['current-state']}",
+            )
+        run = services.run_store.get(run_id)
+        self.assertGreaterEqual(call_count["planning"], 1)
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", run["current-state"])
+
+
+class BlockedAndRestartTests(GuiTestBase):
+    def test_blocked_run_renders_owner_friendly_panel(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        self.inline_runner(
+            services,
+            behaviors_by_engine={
+                "grok": {"REVIEW": _review_fail, "VERIFICATION": _review_fail},
+                "claude": {"REVIEW": _review_fail, "VERIFICATION": _review_fail},
+            },
+        )
+        window = self.make_window(services)
+        target = self.base / "workspaces" / "gui-blocked"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg något som fastnar.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        outcome = services.approve_and_run(contract["run-id"], self.actor)
+        run_id = outcome["execution-run-id"]
+        run = services.run_store.get(run_id)
+        self.assertEqual("BLOCKED", run["current-state"])
+
+        window.refresh_now()
+        self.pump(1.5)
+        snapshot = window.current_snapshot
+        self.assertTrue(
+            any(d.kind == "BLOCKED_RUN" for d in snapshot.decisions),
+            "blocked run missing from decisions inbox",
+        )
+        window.show_run(run_id)
+        self.assertTrue(
+            self.pump(5, lambda: bool(window.view_run_detail.blocked_needed.text())),
+            "blocked panel never rendered owner guidance",
+        )
+        self.assertTrue(window.view_run_detail.blocked_card.isVisible())
+        self.assertIn("beslut", window.view_run_detail.blocked_needed.text().lower())
+
+    def test_gui_restart_reconstructs_state_without_new_events(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        self.inline_runner(services)
+        target = self.base / "workspaces" / "gui-restart"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        outcome = services.approve_and_run(contract["run-id"], self.actor)
+        run_id = outcome["execution-run-id"]
+        events_before = len(services.ledger.read(run_id))
+
+        first = self.make_window(services)
+        first.show_run(run_id)
+        self.pump(1.0)
+        first._timer.stop()
+        first.close()
+
+        fresh_services = CommandCenter(self.repo, state_root=self.base / "state")
+        second = self.make_window(fresh_services)
+        snapshot = second.current_snapshot
+        state_by_id = {run.run_id: run.state for run in snapshot.runs}
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", state_by_id[run_id])
+        second.show_result(run_id)
+        self.pump(1.0)
+        self.assertEqual(
+            events_before,
+            len(fresh_services.ledger.read(run_id)),
+            "GUI observation generated authority events",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

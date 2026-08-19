@@ -183,6 +183,7 @@ class RunDetailView(QWidget):
             self._blocked_inner.box.addWidget(h)
             self._blocked_inner.box.addWidget(label)
         blocked_holder.addWidget(self._blocked_inner)
+        self.blocked_card.setVisible(False)
         box.addWidget(self.blocked_card)
 
         body = hbox(spacing=12)
