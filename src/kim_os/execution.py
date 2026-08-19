@@ -1257,6 +1257,184 @@ class ExecutionRuntime:
             )
         return self.run_store.get(run_id)
 
+    def request_result_change(
+        self, run_id: str, actor_label: str, change_text: str
+    ) -> dict[str, Any]:
+        """Owner change request on a delivered result, as an immutable record.
+
+        Authority-only step: the change text becomes a hash-bound human input,
+        the canonical REQUEST_CHANGE decision transitions the run back to
+        PLANNED, and the pending input id is projected so a runner can plan the
+        change. No engine is invoked here; planning happens in plan_change().
+        """
+
+        text = (change_text or "").strip()
+        if not text:
+            raise ValueError("En ändringsbegäran kräver text")
+        run = self._get_run(run_id)
+        if run["current-state"] != "AWAITING_OWNER_RESULT_TEST":
+            raise InvalidTransitionError(
+                "Owner result change requires AWAITING_OWNER_RESULT_TEST"
+            )
+        input_record = {
+            "input-id": new_id("input"),
+            "run-id": run_id,
+            "captured-at": utc_now(),
+            "kind": "OWNER_RESULT_CHANGE_REQUEST",
+            "content": text,
+            "content-hash": hash_text(text),
+            "actor-label": actor_label,
+        }
+        self.run_store.save_human_input(run_id, input_record)
+        run["pending-change-input-id"] = input_record["input-id"]
+        self.run_store.save_projection(run)
+        result = self.owner_result_decision(run_id, actor_label, "REQUEST_CHANGE")
+        return {"run": result, "input-id": input_record["input-id"]}
+
+    def plan_change(self, run_id: str) -> dict[str, Any]:
+        """Plan additional work packages from a recorded owner change request.
+
+        The frozen contract and its criteria are untouched; verified work
+        packages are kept and reused. The planning engine turns the owner's
+        change text into appended work packages. Fails closed to BLOCKED when
+        no valid change plan can be produced.
+        """
+
+        run = self._get_run(run_id)
+        if run["current-state"] != "PLANNED" or run.get("next-action") != "PLAN_EXECUTION_CHANGE":
+            raise InvalidTransitionError(
+                "Change planning requires PLANNED with a pending change request"
+            )
+        input_id = run.get("pending-change-input-id")
+        if not input_id:
+            raise InvalidTransitionError("No recorded owner change request to plan")
+        change_input = self.run_store.get_human_input(run_id, input_id)
+        contract, envelope, approval = self._governing_records(run)
+        records = self.wp_store.list(run_id)
+        states = run.get("work-packages", {})
+        verified_summary = [
+            {
+                "wp-id": record["wp-id"],
+                "goal": record["goal"],
+                "acceptance-criteria": [
+                    criterion["criterion-id"]
+                    for criterion in record["acceptance-criteria"]
+                ],
+            }
+            for record in records
+            if states.get(record["wp-id"], {}).get("state") == "VERIFIED"
+        ]
+        errors: list[str] = []
+        plan: dict[str, Any] | None = None
+        planner_meta: dict[str, Any] = {}
+        try:
+            decision = self.router.route(role="PLANNING")
+            package = {
+                "context-package-id": new_id("ctx"),
+                "context-role": "PLANNING",
+                "planning-mode": "OWNER_RESULT_CHANGE",
+                "run-id": run_id,
+                "intent-id": run["intent-id"],
+                "contract-revision-id": contract["contract-revision-id"],
+                "contract-hash": contract["contract-hash"],
+                "workspace-root": run["project-workspace"],
+                "goal": contract["payload"]["goal"],
+                "scope": contract["payload"]["scope"],
+                "out-of-scope": contract["payload"]["out_of_scope"],
+                "acceptance-criteria": contract["payload"]["acceptance_criteria"],
+                "owner-change-request": change_input["content"],
+                "verified-work-packages": verified_summary,
+                "constraints": {
+                    "allowed-path-rule": "workspace-relative globs only",
+                    "forbidden-paths": DEFAULT_WP_FORBIDDEN_PATHS,
+                    "max-work-packages": 6,
+                },
+            }
+            package["package-hash"] = hash_json(package)
+            result = decision.adapter.invoke(
+                role=decision.adapter_role,
+                context_package=package,
+                output_schema=EXECUTION_PLAN_SCHEMA,
+                instruction=(
+                    "The owner tested the delivered result and requested the change "
+                    "quoted in owner-change-request. The contract and its acceptance "
+                    "criteria are frozen and already covered by the verified work "
+                    "packages listed; do not re-plan them. Produce only the small "
+                    "additional work packages that implement the requested change, "
+                    "with concrete verification commands runnable inside the "
+                    "workspace. If the change would require widening the contract "
+                    "scope, return no work packages."
+                ),
+            )
+            if result.ok and result.normalized:
+                errors = self._plan_errors(result.normalized, None)
+                if not errors:
+                    plan = result.normalized
+                    planner_meta = {
+                        "source": "ENGINE",
+                        "engine-id": decision.engine_id,
+                        "invocation-id": result.invocation_id,
+                    }
+            else:
+                errors = [(result.failure or {}).get("failure-code", "ENGINE_FAILURE")]
+        except Exception as exc:  # fail-closed: planning problems block, never guess
+            errors = [str(exc)]
+        if plan is None:
+            blocker = {
+                "blocker-id": new_id("blocker"),
+                "blocker-reason": "CHANGE_PLAN_REJECTED",
+                "blocked-from-state": "PLANNED",
+                "change-input-id": input_id,
+                "errors": errors,
+                "resolution-condition": "OWNER_DECISION_REQUIRED",
+            }
+            run["blocker"] = blocker
+            run["next-action"] = "OWNER_DECISION_REQUIRED"
+            self._emit(
+                run,
+                "RUN_BLOCKED",
+                actor={"type": "core", "id": "project-execute.experimental.v1"},
+                payload={"blocker": blocker},
+                to_state="BLOCKED",
+            )
+            return {"run": self.run_store.get(run_id), "new-work-packages": []}
+        new_records = self._persist_plan(
+            run, contract, envelope, plan, offset=len(records)
+        )
+        merged_parked = {
+            entry.get("criterion_id"): entry for entry in run.get("parked-criteria", [])
+        }
+        for entry in plan.get("owner_parked_criteria", []):
+            merged_parked.setdefault(entry.get("criterion_id"), entry)
+        run["parked-criteria"] = list(merged_parked.values())
+        for record in new_records:
+            states[record["wp-id"]] = {
+                "wp-id": record["wp-id"],
+                "state": "QUEUED",
+                "record-hash": record["record-hash"],
+                "attempts": [],
+                "repair-loops": 0,
+                "blocker": None,
+                "assigned-engine": None,
+                "started-at": None,
+                "ended-at": None,
+            }
+        run["work-packages"] = states
+        run["pending-change-input-id"] = None
+        run["next-action"] = "EXECUTE"
+        self._emit(
+            run,
+            "RUN_PLANNED",
+            actor={"type": "core", "id": "project-execute.experimental.v1"},
+            payload={
+                "planning-mode": "OWNER_RESULT_CHANGE",
+                "change-input-id": input_id,
+                "work-package-count": len(new_records),
+                "planner": planner_meta,
+            },
+        )
+        return {"run": self.run_store.get(run_id), "new-work-packages": new_records}
+
     # -------------------------------------------------------------- resume
 
     def resume(self, run_id: str) -> dict[str, Any]:
@@ -1272,6 +1450,11 @@ class ExecutionRuntime:
             return {"run": run, "resume-type": "AWAITING_OWNER_RESULT_TEST"}
         if run["current-state"] == "APPROVED":
             return {"run": run, "resume-type": "PLAN_REQUIRED"}
+        if (
+            run["current-state"] == "PLANNED"
+            and run.get("next-action") == "PLAN_EXECUTION_CHANGE"
+        ):
+            return {"run": run, "resume-type": "PLAN_CHANGE_REQUIRED"}
         if run["current-state"] in {"PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}:
             if run["current-state"] in {"RUNNING", "VERIFYING"}:
                 # The process died mid-flight; recovery re-enters through PLANNED.

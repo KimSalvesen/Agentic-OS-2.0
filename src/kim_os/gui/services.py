@@ -1,0 +1,473 @@
+"""Command Center services: canonical reads and owner-action forwarding.
+
+No Qt in this module. All state shown by the GUI is read from canonical
+stores through here, and every owner action is forwarded to the existing
+KimRuntime / ExecutionRuntime authority APIs. The GUI process never invokes
+an engine for execution work — autonomous runs happen in the detached
+kim_os.exec_runner process that this module spawns and observes.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from ..core import KimRuntime
+from ..exec_runner import is_runner_active, read_runner_status
+from ..execution import ExecutionRuntime
+from ..state import RuntimePaths
+from ..stores import FileReceiptStore, FileRunStore
+from ..errors import KimOSError, RecordIntegrityError
+from ..events import EventLedger
+from ..settings import SettingsStore
+from ..util import read_json
+from ..workpackages import WorkPackageStore
+from . import viewmodels as vm
+
+ENGINE_IDS = ("claude", "codex", "grok")
+
+
+class RunnerAlreadyActive(KimOSError):
+    pass
+
+
+@dataclass(frozen=True)
+class RunDetail:
+    run: vm.RunVM
+    contract: vm.ContractVM | None
+    events: tuple[vm.EventVM, ...]
+    receipt: vm.ReceiptVM | None
+    result: vm.ResultVM | None
+    raw_run: dict[str, Any]
+
+
+class CommandCenter:
+    """One instance per GUI process. Thread-safety: reads are stateless file
+
+    reads; owner actions serialize on a single lock so no two authority
+    actions interleave from different worker threads."""
+
+    def __init__(self, repo_root: Path, state_root: Path | None = None) -> None:
+        self.repo_root = Path(repo_root).resolve(strict=False)
+        self.paths = RuntimePaths.create(state_root)
+        self.run_store = FileRunStore(self.paths)
+        self.receipt_store = FileReceiptStore(self.paths)
+        self.wp_store = WorkPackageStore(self.paths)
+        self.ledger = EventLedger(self.paths)
+        self.settings = SettingsStore(self.paths)
+        self._action_lock = threading.Lock()
+        self._bootstrap_runtime: KimRuntime | None = None
+        self._engine_capabilities: dict[str, dict[str, Any] | None] = {
+            engine_id: None for engine_id in ENGINE_IDS
+        }
+        self._engine_errors: dict[str, str] = {}
+        self._probing = False
+
+    # ------------------------------------------------------------------ setup
+
+    def ensure_gui_defaults(self) -> None:
+        """First GUI start: make the autonomous flow the Command Center default.
+
+        Only when no settings file exists at all; an owner's explicit settings
+        are never overridden. The approval gate still discloses exactly what
+        GODKÄNN OCH KÖR covers."""
+
+        if not self.settings.path.exists():
+            self.settings.update({"autonomous-execution": True})
+
+    def _bootstrap(self) -> KimRuntime:
+        if self._bootstrap_runtime is None:
+            self._bootstrap_runtime = KimRuntime.create(
+                self.repo_root, state_root=self.paths.root
+            )
+        return self._bootstrap_runtime
+
+    def _execution(self) -> ExecutionRuntime:
+        # Authority actions only; empty adapter set guarantees the GUI process
+        # never starts an engine. Planning/execution runs in exec_runner.
+        return ExecutionRuntime(paths=self.paths, adapters={})
+
+    # ------------------------------------------------------------------ reads
+
+    def snapshot(self) -> vm.SnapshotVM:
+        runs: list[vm.RunVM] = []
+        for raw in self.run_store.list():
+            runner_status = None
+            runner_active = False
+            if raw.get("skill-id") == vm.EXECUTION_SKILL:
+                runner_status = read_runner_status(self.paths, raw["run-id"])
+                runner_active = is_runner_active(runner_status)
+            runs.append(
+                vm.run_vm(raw, runner_status=runner_status, runner_active=runner_active)
+            )
+        return vm.snapshot_vm(runs)
+
+    def run_detail(self, run_id: str) -> RunDetail:
+        raw = self.run_store.get(run_id)
+        wp_records = {
+            record["wp-id"]: record for record in self.wp_store.list(run_id)
+        }
+        runner_status = read_runner_status(self.paths, run_id)
+        run = vm.run_vm(
+            raw,
+            wp_records=wp_records,
+            runner_status=runner_status,
+            runner_active=is_runner_active(runner_status),
+        )
+        contract = None
+        try:
+            contract_raw = self.run_store.get_contract(
+                run_id, raw.get("approved-contract-revision-id") or None
+            )
+            contract = vm.contract_vm(contract_raw, raw)
+        except (FileNotFoundError, OSError, ValueError, RecordIntegrityError):
+            contract = None
+        events = tuple(vm.event_vm(event) for event in self._safe_events(run_id))
+        receipt = self._latest_receipt_vm(run_id)
+        result = None
+        if run.kind == "EXECUTION" and raw.get("report-path"):
+            report = self._safe_json(Path(str(raw["report-path"])))
+            result = vm.result_vm(run, report, receipt, self.validated_launcher(raw))
+        elif run.kind == "EXECUTION":
+            result = vm.result_vm(run, None, receipt, self.validated_launcher(raw))
+        return RunDetail(
+            run=run,
+            contract=contract,
+            events=events,
+            receipt=receipt,
+            result=result,
+            raw_run=raw,
+        )
+
+    def latest_contract(self, run_id: str) -> vm.ContractVM:
+        raw = self.run_store.get(run_id)
+        contract_raw = self.run_store.get_contract(run_id)
+        return vm.contract_vm(contract_raw, raw)
+
+    def receipts(self) -> list[vm.ReceiptVM]:
+        try:
+            records = self.receipt_store.list()
+            return [vm.receipt_vm(record) for record in records]
+        except RecordIntegrityError:
+            # Fail visible: verify per run so one tampered receipt cannot hide
+            # the rest, and the tampered one is shown with integrity FAIL.
+            items: list[vm.ReceiptVM] = []
+            for path in sorted(self.paths.receipts.glob("*/*.json")):
+                record = self._safe_json(path)
+                if not record:
+                    continue
+                try:
+                    self.receipt_store.list(record.get("run-id"))
+                    items.append(vm.receipt_vm(record))
+                except RecordIntegrityError:
+                    items.append(vm.receipt_vm(record, integrity_ok=False))
+            return items
+
+    def _latest_receipt_vm(self, run_id: str) -> vm.ReceiptVM | None:
+        try:
+            record = self.receipt_store.latest(run_id)
+        except RecordIntegrityError:
+            fallback = sorted(self.paths.receipts.glob(f"{run_id}/*.json"))
+            if not fallback:
+                return None
+            record = self._safe_json(fallback[-1])
+            return vm.receipt_vm(record, integrity_ok=False) if record else None
+        return vm.receipt_vm(record) if record else None
+
+    def _safe_events(self, run_id: str) -> list[dict[str, Any]]:
+        try:
+            return self.ledger.read(run_id)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _safe_json(path: Path) -> dict[str, Any] | None:
+        try:
+            return read_json(path)
+        except (OSError, ValueError):
+            return None
+
+    # ------------------------------------------------------------- engines
+
+    def engine_vms(self, *, working: dict[str, str] | None = None) -> list[vm.EngineVM]:
+        working = working or {}
+        return [
+            vm.engine_vm(
+                engine_id,
+                self._engine_capabilities.get(engine_id),
+                working_on=working.get(engine_id, ""),
+                probing=self._probing and self._engine_capabilities.get(engine_id) is None,
+                error=self._engine_errors.get(engine_id, ""),
+            )
+            for engine_id in ENGINE_IDS
+        ]
+
+    def probe_engines(self) -> list[vm.EngineVM]:
+        """Slow (runs each CLI's --help/--version); call from a worker thread."""
+
+        from ..engines.claude import ClaudeAdapter
+        from ..engines.codex import CodexAdapter
+        from ..engines.grok import GrokAdapter
+
+        self._probing = True
+        factories = {
+            "claude": ClaudeAdapter,
+            "codex": CodexAdapter,
+            "grok": GrokAdapter,
+        }
+        try:
+            for engine_id, factory in factories.items():
+                try:
+                    capability = factory(self.paths, self.repo_root).detect()
+                    self._engine_capabilities[engine_id] = capability.as_dict()
+                    self._engine_errors.pop(engine_id, None)
+                except Exception as exc:
+                    self._engine_capabilities[engine_id] = None
+                    self._engine_errors[engine_id] = str(exc)
+        finally:
+            self._probing = False
+        return self.engine_vms()
+
+    # ------------------------------------------- bootstrap owner flow
+
+    def start_understanding(
+        self,
+        *,
+        purpose: str,
+        workspace: str,
+        constraints_text: str,
+        actor: str,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        if not purpose.strip():
+            raise ValueError("Beskriv vad projektet ska åstadkomma")
+        if not workspace.strip():
+            raise ValueError("Välj var projektet ska ligga")
+        constraints = [
+            item.strip()
+            for line in constraints_text.splitlines()
+            for item in line.split(";")
+            if item.strip()
+        ]
+        runtime = self._bootstrap()
+        with self._action_lock:
+            previous = runtime.set_progress_observer(progress)
+            try:
+                contract = runtime.create_project_run(
+                    {
+                        "project-purpose": purpose,
+                        "requested-workspace": workspace,
+                        "constraints-raw": constraints_text,
+                        "constraints": constraints,
+                        "constraints-derived": {
+                            "items": constraints,
+                            "source-field": "constraints-raw",
+                            "derivation": "split-lines-then-semicolons-and-trim-items",
+                        },
+                        "actor-label": actor,
+                        "project-name": Path(workspace).name,
+                        "risk-level": "STANDARD",
+                        "desired-engine": self.settings.load()["default-engine"],
+                        "technical-environment": "Inte angiven",
+                        "additional-context": "",
+                    }
+                )
+            finally:
+                runtime.set_progress_observer(previous)
+        return contract
+
+    def request_contract_change(
+        self,
+        run_id: str,
+        actor: str,
+        change_text: str,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        if not change_text.strip():
+            raise ValueError("Ändringstext krävs")
+        runtime = self._bootstrap()
+        with self._action_lock:
+            previous = runtime.set_progress_observer(progress)
+            try:
+                return runtime.request_change(run_id, actor, change_text)
+            finally:
+                runtime.set_progress_observer(previous)
+
+    def approve_and_run(
+        self,
+        run_id: str,
+        actor: str,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """The single owner gate: bootstrap now; autonomous execution follows
+
+        in the detached runner when the autonomous-execution setting is on."""
+
+        runtime = self._bootstrap()
+        with self._action_lock:
+            contract = runtime.run_store.get_contract(run_id)
+            from ..contracts import blocking_questions
+
+            if blocking_questions(contract["payload"]):
+                raise ValueError(
+                    "Alla verkligt blockerande frågor måste lösas via BEGÄR ÄNDRING före godkännande."
+                )
+            previous = runtime.set_progress_observer(progress)
+            try:
+                runtime.approve_and_run(run_id, actor)
+                result = runtime.execute_confirmed(run_id)
+            finally:
+                runtime.set_progress_observer(previous)
+            receipt = result["receipt"]
+            outcome: dict[str, Any] = {
+                "receipt": receipt,
+                "bootstrap-run-id": run_id,
+                "execution-run-id": None,
+            }
+            if (
+                receipt["verification-result"] == "PASS"
+                and self.settings.load().get("autonomous-execution") is True
+            ):
+                execution_run = self._execution().create_execution_run(
+                    bootstrap_runtime=runtime,
+                    bootstrap_run_id=run_id,
+                    actor_label=actor,
+                )
+                self._spawn_runner_locked(execution_run["run-id"])
+                outcome["execution-run-id"] = execution_run["run-id"]
+            return outcome
+
+    def reject_contract(self, run_id: str, actor: str) -> dict[str, Any]:
+        with self._action_lock:
+            return self._bootstrap().reject_contract(run_id, actor)
+
+    def cancel_bootstrap(self, run_id: str, actor: str) -> dict[str, Any]:
+        with self._action_lock:
+            return self._bootstrap().cancel_run(run_id, actor)
+
+    # ------------------------------------------- execution owner flow
+
+    def stop_execution(self, run_id: str, actor: str) -> dict[str, Any]:
+        with self._action_lock:
+            return self._execution().stop(run_id, actor)
+
+    def owner_result_decision(
+        self, run_id: str, actor: str, decision: str
+    ) -> dict[str, Any]:
+        with self._action_lock:
+            return self._execution().owner_result_decision(run_id, actor, decision)
+
+    def request_result_change(
+        self, run_id: str, actor: str, change_text: str
+    ) -> dict[str, Any]:
+        with self._action_lock:
+            outcome = self._execution().request_result_change(
+                run_id, actor, change_text
+            )
+            self._spawn_runner_locked(run_id)
+            return outcome
+
+    def resume_execution(self, run_id: str) -> int:
+        """Continue an interrupted or planned run in the detached runner."""
+
+        with self._action_lock:
+            return self._spawn_runner_locked(run_id)
+
+    def _spawn_runner_locked(self, run_id: str) -> int:
+        status = read_runner_status(self.paths, run_id)
+        if is_runner_active(status):
+            raise RunnerAlreadyActive(
+                f"En körningsprocess är redan aktiv för {run_id} (pid {status.get('pid')})"
+            )
+        source_root = self.repo_root / "src"
+        env = dict(os.environ)
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{source_root}{os.pathsep}{existing}" if existing else str(source_root)
+        )
+        env.setdefault("PYTHONUTF8", "1")
+        creationflags = 0
+        if os.name == "nt":
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "kim_os.exec_runner",
+                "--run-id",
+                run_id,
+                "--state-root",
+                str(self.paths.root),
+                "--repo-root",
+                str(self.repo_root),
+            ],
+            cwd=str(self.repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        return process.pid
+
+    # ------------------------------------------------------------- helpers
+
+    def validated_launcher(self, raw_run: dict[str, Any]) -> str | None:
+        """Only a launcher that is a real file directly in the canonical
+
+        project workspace qualifies; nothing from free text is executed."""
+
+        workspace_text = raw_run.get("project-workspace")
+        if not workspace_text:
+            return None
+        workspace = Path(str(workspace_text)).resolve(strict=False)
+        if not workspace.is_dir():
+            return None
+        candidates = sorted(workspace.glob("START-*.cmd")) + sorted(
+            workspace.glob("START-*.bat")
+        )
+        for candidate in candidates:
+            resolved = candidate.resolve(strict=False)
+            if resolved.parent == workspace and resolved.is_file():
+                return str(resolved)
+        return None
+
+    def open_launcher(self, raw_run: dict[str, Any]) -> str:
+        launcher = self.validated_launcher(raw_run)
+        if launcher is None:
+            raise KimOSError("Ingen validerad startfil finns i projektroten.")
+        os.startfile(launcher)  # type: ignore[attr-defined]
+        return launcher
+
+    @staticmethod
+    def open_folder(path: str) -> None:
+        target = Path(path).resolve(strict=False)
+        if not target.is_dir():
+            raise KimOSError(f"Mappen finns inte: {target}")
+        os.startfile(str(target))  # type: ignore[attr-defined]
+
+    @staticmethod
+    def open_file(path: str) -> None:
+        target = Path(path).resolve(strict=False)
+        if not target.is_file():
+            raise KimOSError(f"Filen finns inte: {target}")
+        os.startfile(str(target))  # type: ignore[attr-defined]
+
+    def actor_label(self) -> str:
+        return os.environ.get("USERNAME", "local-owner")
+
+    def load_settings(self) -> dict[str, Any]:
+        return self.settings.load()
+
+    def update_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
+        return self.settings.update(changes)

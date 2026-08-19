@@ -1,0 +1,331 @@
+"""Command Center main window: sidebar, navigation, polling, error surface.
+
+The window is an observer: a poll timer reads canonical state through the
+services layer in a worker thread and every view re-renders from the snapshot.
+Closing the window never cancels an autonomous run — the detached runner and
+the canonical stores carry the truth.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QStackedWidget,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import texts, theme
+from .services import CommandCenter
+from .viewmodels import SnapshotVM
+from .widgets import StatusChip, hbox, vbox
+from .workers import Invoker
+from .views.contract import ContractView
+from .views.decisions import DecisionsView
+from .views.engines import EnginesView
+from .views.history import HistoryView
+from .views.new_project import NewProjectView
+from .views.overview import OverviewView
+from .views.projects import ProjectDetailView, ProjectsView
+from .views.results import ResultDetailView, ResultsView
+from .views.runs import RunDetailView, RunsView
+
+POLL_INTERVAL_MS = 2000
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, services: CommandCenter) -> None:
+        super().__init__()
+        self.services = services
+        self.invoker = Invoker(self)
+        self.current_snapshot: SnapshotVM | None = None
+        self.current_engines = services.engine_vms()
+        self._poll_inflight = False
+        self._gui_prefs_path = services.paths.config / "gui.json"
+        prefs = self._load_prefs()
+        self.theme_name: str = prefs.get("theme", "dark")
+        self.show_technical: bool = bool(prefs.get("show-technical", False))
+        self.palette_map = theme.DARK if self.theme_name == "dark" else theme.LIGHT
+
+        self.setWindowTitle(f"{texts.APP_TITLE} — Command Center")
+        self.resize(1280, 820)
+        self.setMinimumSize(1024, 680)
+
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ---------------------------------------------------------- sidebar
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(230)
+        side_box = QVBoxLayout(sidebar)
+        side_box.setContentsMargins(16, 18, 16, 16)
+        side_box.setSpacing(4)
+        app_title = QLabel("KIM / CADCAM")
+        app_title.setObjectName("AppTitle")
+        app_subtitle = QLabel("AGENTIC OS · EXPERIMENTAL")
+        app_subtitle.setObjectName("AppSubtitle")
+        side_box.addWidget(app_title)
+        side_box.addWidget(app_subtitle)
+        side_box.addSpacing(14)
+        self.nav = QListWidget()
+        self.nav.setObjectName("Nav")
+        self._nav_ids: list[str] = []
+        for nav_id, label in texts.NAV_ITEMS:
+            self.nav.addItem(QListWidgetItem(label))
+            self._nav_ids.append(nav_id)
+        self.nav.currentRowChanged.connect(self._nav_changed)
+        side_box.addWidget(self.nav, 1)
+        outer.addWidget(sidebar)
+
+        # ------------------------------------------------------------- main
+        main = QWidget()
+        main_box = QVBoxLayout(main)
+        main_box.setContentsMargins(0, 0, 0, 0)
+        main_box.setSpacing(0)
+        top = QFrame()
+        top.setObjectName("TopBar")
+        top.setFixedHeight(56)
+        top_box = QHBoxLayout(top)
+        top_box.setContentsMargins(24, 0, 24, 0)
+        self.view_title = QLabel("Översikt")
+        self.view_title.setObjectName("ViewTitle")
+        self.system_chip = StatusChip("", "idle", self.palette_map)
+        top_box.addWidget(self.view_title)
+        top_box.addStretch(1)
+        top_box.addWidget(self.system_chip)
+        main_box.addWidget(top)
+
+        self.stack = QStackedWidget()
+        main_box.addWidget(self.stack, 1)
+        outer.addWidget(main, 1)
+
+        self.view_overview = OverviewView(self)
+        self.view_new_project = NewProjectView(self)
+        self.view_projects = ProjectsView(self)
+        self.view_runs = RunsView(self)
+        self.view_decisions = DecisionsView(self)
+        self.view_results = ResultsView(self)
+        self.view_engines = EnginesView(self)
+        self.view_history = HistoryView(self)
+        from .views.settings_view import SettingsView
+
+        self.view_settings = SettingsView(self)
+        self.view_contract = ContractView(self)
+        self.view_run_detail = RunDetailView(self)
+        self.view_result_detail = ResultDetailView(self)
+        self.view_project_detail = ProjectDetailView(self)
+
+        self._pages: dict[str, QWidget] = {
+            "overview": self.view_overview,
+            "new-project": self.view_new_project,
+            "projects": self.view_projects,
+            "runs": self.view_runs,
+            "decisions": self.view_decisions,
+            "results": self.view_results,
+            "engines": self.view_engines,
+            "history": self.view_history,
+            "settings": self.view_settings,
+            "contract": self.view_contract,
+            "run-detail": self.view_run_detail,
+            "result-detail": self.view_result_detail,
+            "project-detail": self.view_project_detail,
+        }
+        for page in self._pages.values():
+            self.stack.addWidget(page)
+
+        self.setStatusBar(QStatusBar())
+        self.statusBar().showMessage(
+            "Command Center visar kanonisk KIM OS-state. Autonoma körningar "
+            "fortsätter även om fönstret stängs."
+        )
+
+        self.apply_theme()
+        self.nav.setCurrentRow(0)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(POLL_INTERVAL_MS)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+        self._poll()
+        self.invoker.run(self.services.probe_engines, on_done=self._engines_ready)
+
+    # ------------------------------------------------------------------ prefs
+
+    def _load_prefs(self) -> dict[str, Any]:
+        try:
+            return json.loads(self._gui_prefs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_prefs(self) -> None:
+        try:
+            self._gui_prefs_path.write_text(
+                json.dumps(
+                    {"theme": self.theme_name, "show-technical": self.show_technical},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def set_theme(self, name: str) -> None:
+        self.theme_name = "light" if name == "light" else "dark"
+        self.palette_map = theme.LIGHT if self.theme_name == "light" else theme.DARK
+        self._save_prefs()
+        self.apply_theme()
+        if self.current_snapshot:
+            self._distribute(self.current_snapshot)
+
+    def set_show_technical(self, value: bool) -> None:
+        self.show_technical = bool(value)
+        self._save_prefs()
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(theme.stylesheet(self.palette_map))
+        self.system_chip.set_palette(self.palette_map)
+
+    # ------------------------------------------------------------- navigation
+
+    def _nav_changed(self, row: int) -> None:
+        if 0 <= row < len(self._nav_ids):
+            self._show_page(self._nav_ids[row])
+
+    def navigate(self, nav_id: str) -> None:
+        if nav_id in self._nav_ids:
+            self.nav.setCurrentRow(self._nav_ids.index(nav_id))
+        else:
+            self._show_page(nav_id)
+
+    def _show_page(self, page_id: str) -> None:
+        page = self._pages.get(page_id)
+        if page is None:
+            return
+        titles = dict(texts.NAV_ITEMS)
+        detail_titles = {
+            "contract": "Förståelsekontrakt",
+            "run-detail": "Körning",
+            "result-detail": "Resultat",
+            "project-detail": "Projekt",
+        }
+        self.view_title.setText(titles.get(page_id) or detail_titles.get(page_id, ""))
+        self.stack.setCurrentWidget(page)
+        if self.current_snapshot is not None and hasattr(page, "refresh"):
+            page.refresh(self.current_snapshot)
+
+    def show_contract(self, run_id: str) -> None:
+        self._show_page("contract")
+        self.view_contract.load(run_id)
+
+    def show_run(self, run_id: str) -> None:
+        self._show_page("run-detail")
+        self.view_run_detail.load(run_id)
+
+    def show_result(self, run_id: str) -> None:
+        self._show_page("result-detail")
+        self.view_result_detail.load(run_id)
+
+    def show_project(self, workspace: str) -> None:
+        self._show_page("project-detail")
+        self.view_project_detail.load(workspace)
+
+    # ---------------------------------------------------------------- polling
+
+    def refresh_now(self) -> None:
+        self._poll(force=True)
+
+    def _poll(self, force: bool = False) -> None:
+        if self._poll_inflight and not force:
+            return
+        self._poll_inflight = True
+        self.invoker.run(
+            self.services.snapshot,
+            on_done=self._snapshot_ready,
+            on_error=self._snapshot_failed,
+        )
+
+    def _snapshot_ready(self, snapshot: SnapshotVM) -> None:
+        self._poll_inflight = False
+        self.current_snapshot = snapshot
+        self._distribute(snapshot)
+
+    def _snapshot_failed(self, _message: str, _technical: str) -> None:
+        # Store temporarily unavailable: keep the last snapshot; never guess.
+        self._poll_inflight = False
+        self.system_chip.set_status("STATE OTILLGÄNGLIG", "error")
+
+    def _distribute(self, snapshot: SnapshotVM) -> None:
+        self.system_chip.set_palette(self.palette_map)
+        self.system_chip.set_status(snapshot.system_status_label, snapshot.system_tone)
+        decisions = len(snapshot.decisions)
+        row = self._nav_ids.index("decisions")
+        label = dict(texts.NAV_ITEMS)["decisions"]
+        self.nav.item(row).setText(f"{label}  ({decisions})" if decisions else label)
+        current = self.stack.currentWidget()
+        for page in self._pages.values():
+            if page is current and hasattr(page, "refresh"):
+                page.refresh(snapshot)
+        # The run-detail page follows live state while visible.
+        if current is self.view_run_detail:
+            self.view_run_detail.refresh_if_current()
+
+    def _engines_ready(self, engines) -> None:
+        self.current_engines = engines
+        if self.current_snapshot:
+            self._distribute(self.current_snapshot)
+
+    # ------------------------------------------------------------------ misc
+
+    def toast(self, message: str) -> None:
+        self.statusBar().showMessage(message, 8000)
+
+    def confirm(self, title: str, message: str) -> bool:
+        result = QMessageBox.question(
+            self,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return result == QMessageBox.StandardButton.Yes
+
+    def show_error(self, title: str, message: str, technical: str = "") -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(f"{title}\n\n{message}")
+        if technical:
+            box.setDetailedText(technical)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        if self.view_new_project.busy:
+            if not self.confirm(
+                "Analys pågår",
+                "Projektanalysen pågår i detta fönster. Om du stänger nu kan den "
+                "avbrytas; körningen kan senare återupptas från Väntande beslut.\n\n"
+                "Stänga ändå?",
+            ):
+                event.ignore()
+                return
+        # Autonomous runs live in the detached runner process and continue.
+        event.accept()

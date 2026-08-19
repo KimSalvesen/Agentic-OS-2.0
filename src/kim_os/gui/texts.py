@@ -1,0 +1,176 @@
+"""Owner-facing Swedish strings for the Command Center.
+
+Technical identifiers stay English (they are data, not UI copy); everything
+the owner reads in the normal flow lives here so wording stays consistent.
+"""
+
+from __future__ import annotations
+
+APP_TITLE = "KIM / CADCAM AGENTIC OS"
+APP_SUBTITLE = "Command Center — EXPERIMENTAL"
+
+NAV_ITEMS = (
+    ("overview", "Översikt"),
+    ("new-project", "Nytt projekt"),
+    ("projects", "Projekt"),
+    ("runs", "Aktiva körningar"),
+    ("decisions", "Väntande beslut"),
+    ("results", "Resultat"),
+    ("engines", "Agenter"),
+    ("history", "Historik / Kvitton"),
+    ("settings", "Inställningar"),
+)
+
+SYSTEM_STATUS = {
+    "READY": "REDO",
+    "WORKING": "ARBETAR",
+    "BLOCKED": "BLOCKERAD",
+    "WAITING_FOR_OWNER": "VÄNTAR PÅ DIG",
+}
+
+# Bootstrap (project.bootstrap.v1) run states.
+BOOTSTRAP_STATE_LABELS = {
+    "DRAFT": "Utkast",
+    "INTENT_REGISTERED": "Intent registrerad",
+    "UNDERSTANDING": "Analyserar projektet",
+    "AWAITING_OWNER_APPROVAL": "Väntar på ditt godkännande",
+    "APPROVED": "Godkänd",
+    "PLANNED": "Planerad",
+    "RUNNING": "Arbetar",
+    "VERIFYING": "Verifierar",
+    "VERIFICATION_FAILED": "Verifiering misslyckades",
+    "COMPLETE": "Klar",
+    "FAILED": "Misslyckad",
+    "CANCELLED": "Avbruten",
+    "SUPERSEDED": "Ersatt",
+    "BLOCKED": "Blockerad",
+}
+
+# Execution (project.execute.v1) run states.
+EXECUTION_STATE_LABELS = {
+    "APPROVED": "Godkänd — väntar på planering",
+    "PLANNED": "Planerad",
+    "RUNNING": "Autonom exekvering",
+    "VERIFYING": "Verifierar resultatet",
+    "AWAITING_OWNER_RESULT_TEST": "Resultat väntar på ditt test",
+    "COMPLETE": "Accepterad och klar",
+    "BLOCKED": "Blockerad",
+    "FAILED": "Misslyckad",
+    "CANCELLED": "Avbruten",
+}
+
+WP_STATE_LABELS = {
+    "QUEUED": "I kö",
+    "READY": "Redo",
+    "RUNNING": "Implementeras",
+    "TESTING": "Testas",
+    "REPAIRING": "Repareras",
+    "REVIEWING": "Granskas",
+    "VERIFIED": "Verifierat",
+    "BLOCKED": "Blockerat",
+    "FAILED": "Misslyckat",
+    "CANCELLED": "Avbrutet",
+}
+
+WP_STATE_SYMBOLS = {
+    "QUEUED": "○",
+    "READY": "○",
+    "RUNNING": "●",
+    "TESTING": "●",
+    "REPAIRING": "●",
+    "REVIEWING": "●",
+    "VERIFIED": "✓",
+    "BLOCKED": "⚠",
+    "FAILED": "✗",
+    "CANCELLED": "⊘",
+}
+
+ENGINE_NAMES = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "mock": "Mock"}
+
+ENGINE_STATUS_LABELS = {
+    "AVAILABLE": "REDO",
+    "WORKING": "ARBETAR",
+    "UNAVAILABLE": "EJ TILLGÄNGLIG",
+    "ERROR": "FEL",
+    "PROBING": "SÖKER…",
+    "UNKNOWN": "OKÄND",
+}
+
+ROLE_LABELS = {
+    "UNDERSTANDING": "Förståelse",
+    "PLANNING": "Planering",
+    "EXECUTION": "Implementation",
+    "REPAIR": "Reparation",
+    "VERIFICATION": "Verifiering",
+    "REVIEW": "Granskning",
+    "FALSIFICATION": "Falsifiering",
+    "TEST": "Test",
+}
+
+BLOCKER_REASON_LABELS = {
+    "WORK_PACKAGES_BLOCKED_OR_FAILED": "Ett eller flera arbetspaket kunde inte slutföras",
+    "REPAIR_LOOP_BUDGET_EXHAUSTED": "Reparationsbudgeten är förbrukad",
+    "IDENTICAL_FAILURE_REPEATED": "Samma fel återkom flera gånger",
+    "ELAPSED_BUDGET_EXHAUSTED": "Tidsbudgeten är förbrukad",
+    "CHANGE_PLAN_REJECTED": "Ändringsbegäran kunde inte planeras",
+    "PROCESS_INTERRUPTED": "Processen avbröts — kan återupptas",
+    "SCOPE_VIOLATION": "Arbete utanför tillåtet område upptäcktes",
+    "OWNER_DECISION_REQUIRED": "Ditt beslut krävs",
+    "NO_ENGINE_AVAILABLE": "Ingen motor är tillgänglig",
+}
+
+# Human-readable timeline lines per ledger event type.
+EVENT_LABELS = {
+    "INTENT_REGISTERED": "Projektbeskrivning registrerad",
+    "UNDERSTANDING_STARTED": "Analys startad",
+    "UNDERSTANDING_READY": "Förståelsekontrakt klart",
+    "CONTRACT_REVISION_CREATED": "Ny kontraktsrevision skapad",
+    "CHANGE_REQUESTED": "Ändring begärd",
+    "OWNER_APPROVAL_RECORDED": "Godkännande registrerat",
+    "RUN_APPROVED": "Körning godkänd",
+    "EXECUTION_STARTED": "Autonom exekvering startad",
+    "RUN_PLANNED": "Arbetspaket planerade",
+    "RUN_BLOCKED": "Körningen blockerades",
+    "RUN_UNBLOCKED": "Körningen återupptogs",
+    "RUN_CANCELLED": "Körningen avbröts",
+    "RUN_COMPLETED": "Körningen slutförd",
+    "VERIFICATION_STARTED": "Verifiering startad",
+    "VERIFICATION_COMPLETED": "Verifiering klar",
+    "RECEIPT_ISSUED": "Kvitto utfärdat",
+    "CHECKPOINT_CREATED": "Checkpoint sparad",
+    "STOP_APPLIED": "Stopp begärt av ägaren",
+    "EXPERIMENTAL.EXECUTION_RUN_CREATED": "Exekveringskörning skapad",
+    "EXPERIMENTAL.WP_CREATED": "Arbetspaket skapat",
+    "EXPERIMENTAL.WP_STATE_CHANGED": "Arbetspaket bytte status",
+    "EXPERIMENTAL.AUTONOMOUS_WORK_COMPLETE": "Autonomt arbete klart — väntar på ditt test",
+    "EXPERIMENTAL.OWNER_RESULT_DECISION": "Ägarbeslut om resultatet",
+    "EXPERIMENTAL.REVERIFICATION_REQUIRED": "Omverifiering krävs",
+    "EXPERIMENTAL.ENVELOPE_REVOKED": "Godkännandet återkallades",
+}
+
+NEXT_ACTION_LABELS = {
+    "OWNER_RESULT_TEST": "Prova resultatet och fatta beslut",
+    "OWNER_DECISION_REQUIRED": "Ditt beslut krävs",
+    "EXECUTE": "Fortsätter automatiskt",
+    "PLAN_EXECUTION": "Planering väntar",
+    "PLAN_EXECUTION_CHANGE": "Ändringsplanering väntar",
+    "AWAIT_OWNER_APPROVAL": "Väntar på ditt godkännande",
+    "NONE": "Ingen åtgärd",
+}
+
+APPROVAL_DISCLOSURE_AUTONOMOUS = (
+    "GODKÄNN OCH KÖR omfattar: bootstrap-paketet och därefter autonom exekvering "
+    "(plan, bygge, test, reparation, oberoende granskning) i exakt den visade "
+    "projektroten. Push, deploy, externa konton och CAD/CAM-write förblir spärrade. "
+    "Körningen slutar alltid med att du själv provar resultatet."
+)
+APPROVAL_DISCLOSURE_BOOTSTRAP_ONLY = (
+    "GODKÄNN OCH KÖR skapar endast bootstrap-paketet i den visade projektroten. "
+    "Autonom exekvering är avstängd i Inställningar."
+)
+
+NOT_AUTHORIZED = "EJ BEHÖRIGT"
+NO_PENDING_DECISIONS = "Inga beslut väntar på dig."
+NO_ACTIVE_RUNS = "Inga aktiva körningar."
+NO_RESULTS = "Inga resultat väntar på test."
+NO_BLOCKING_QUESTIONS = "Inga ytterligare beslut krävs."

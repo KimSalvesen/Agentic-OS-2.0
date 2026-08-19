@@ -1,0 +1,393 @@
+"""Aktiva körningar: lista, run-detaljer, arbetspaket, agenter, händelser."""
+
+from __future__ import annotations
+
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..services import RunDetail
+from ..viewmodels import RunVM, WorkPackageVM, format_age, format_datetime
+from ..widgets import (
+    AgentPanel,
+    Card,
+    Disclosure,
+    KeyValueRow,
+    StatusChip,
+    Timeline,
+    WorkPackageList,
+    hbox,
+    vbox,
+)
+
+
+class RunsView(QWidget):
+    """Kortlista över alla aktiva körningar."""
+
+    def __init__(self, app) -> None:
+        super().__init__()
+        self.app = app
+        outer = vbox(self, margin=24, spacing=12)
+        title = QLabel("Aktiva körningar")
+        title.setObjectName("H1")
+        outer.addWidget(title)
+        self.empty = QLabel("Inga aktiva körningar.")
+        self.empty.setObjectName("Dim")
+        outer.addWidget(self.empty)
+        self.cards_host = QWidget()
+        self.cards_box = vbox(self.cards_host, margin=0, spacing=10)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.cards_host)
+        outer.addWidget(scroll, 1)
+
+    def refresh(self, snapshot) -> None:
+        while self.cards_box.count():
+            item = self.cards_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        active = list(snapshot.active_runs)
+        self.empty.setVisible(not active)
+        palette = self.app.palette_map
+        for run in active:
+            card = Card(clickable=True)
+            head = hbox()
+            name = QLabel(run.project_name)
+            name.setObjectName("H2")
+            chip = StatusChip(run.state_label, run.tone, palette)
+            head.addWidget(name)
+            head.addStretch(1)
+            head.addWidget(chip)
+            card.box.addLayout(head)
+            info_parts = [
+                "Bootstrap" if run.kind == "BOOTSTRAP" else "Autonom exekvering",
+                run.progress_text,
+                f"Elapsed: {run.elapsed}",
+            ]
+            info = QLabel("  ·  ".join(part for part in info_parts if part))
+            info.setObjectName("Dim")
+            card.box.addWidget(info)
+            last = QLabel(f"Senaste händelse: {run.last_event_label}")
+            last.setWordWrap(True)
+            card.box.addWidget(last)
+            run_id = run.run_id
+            card.clicked.connect(lambda rid=run_id: self.app.show_run(rid))
+            self.cards_box.addWidget(card)
+        self.cards_box.addStretch(1)
+
+
+class WorkPackageDialog(QDialog):
+    """Detaljer för ett arbetspaket; enkel default, allt bakom en dialog."""
+
+    def __init__(self, parent: QWidget, wp: WorkPackageVM) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{wp.number} — detaljer")
+        self.setMinimumSize(620, 420)
+        box = QVBoxLayout(self)
+        title = QLabel(wp.goal or wp.number)
+        title.setObjectName("H2")
+        title.setWordWrap(True)
+        box.addWidget(title)
+        rows = [
+            ("Status", f"{wp.symbol} {wp.state_label}"),
+            ("Motor", wp.engine_name),
+            ("Försök", str(wp.attempts)),
+            ("Reparationsloopar", str(wp.repair_loops)),
+            ("Startad", format_datetime(wp.started_at)),
+            ("Avslutad", format_datetime(wp.ended_at)),
+        ]
+        if wp.blocker_label:
+            rows.append(("Blockerad därför att", wp.blocker_label))
+        for key, value in rows:
+            box.addWidget(KeyValueRow(key, value))
+        tech = Disclosure("Visa tekniska detaljer")
+        tech.content_box.addWidget(KeyValueRow("WP id", wp.wp_id))
+        tech.content_box.addWidget(
+            KeyValueRow("Tillåtna sökvägar", "\n".join(wp.allowed_paths) or "—")
+        )
+        tech.content_box.addWidget(
+            KeyValueRow(
+                "Verifieringskommandon", "\n".join(wp.verification_commands) or "—"
+            )
+        )
+        if wp.last_result:
+            summary = str(wp.last_result.get("status", ""))
+            tech.content_box.addWidget(KeyValueRow("Senaste resultat", summary))
+        if wp.last_review:
+            review = f"{wp.last_review.get('engine-id', '')}: {wp.last_review.get('result', '')}"
+            tech.content_box.addWidget(KeyValueRow("Senaste granskning", review))
+        box.addWidget(tech)
+        box.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("Stäng")
+        buttons.rejected.connect(self.reject)
+        buttons.clicked.connect(lambda _b: self.accept())
+        box.addWidget(buttons)
+
+
+class RunDetailView(QWidget):
+    def __init__(self, app) -> None:
+        super().__init__()
+        self.app = app
+        self.run_id: str | None = None
+        outer = vbox(self, margin=0, spacing=0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        box = vbox(inner, margin=24, spacing=12)
+
+        head = hbox()
+        self.title = QLabel("")
+        self.title.setObjectName("H1")
+        self.state_chip = StatusChip("", "idle", app.palette_map)
+        head.addWidget(self.title)
+        head.addStretch(1)
+        head.addWidget(self.state_chip)
+        box.addLayout(head)
+
+        self.summary = QLabel("")
+        self.summary.setObjectName("Dim")
+        self.summary.setWordWrap(True)
+        box.addWidget(self.summary)
+
+        self.blocked_card = QWidget()
+        blocked_holder = vbox(self.blocked_card, margin=0, spacing=0)
+        self._blocked_inner = Card()
+        self._blocked_inner.setObjectName("BlockedCard")
+        self.blocked_title = QLabel("KÖRNING BLOCKERAD")
+        self.blocked_title.setObjectName("H2")
+        self._blocked_inner.box.addWidget(self.blocked_title)
+        self.blocked_what = QLabel("")
+        self.blocked_what.setWordWrap(True)
+        self.blocked_tried = QLabel("")
+        self.blocked_tried.setWordWrap(True)
+        self.blocked_needed = QLabel("")
+        self.blocked_needed.setWordWrap(True)
+        for heading, label in (
+            ("VAD HAR HÄNT?", self.blocked_what),
+            ("VAD HAR SYSTEMET REDAN PROVAT?", self.blocked_tried),
+            ("VAD BEHÖVS FRÅN DIG?", self.blocked_needed),
+        ):
+            h = QLabel(heading)
+            h.setObjectName("Dim")
+            self._blocked_inner.box.addWidget(h)
+            self._blocked_inner.box.addWidget(label)
+        blocked_holder.addWidget(self._blocked_inner)
+        box.addWidget(self.blocked_card)
+
+        body = hbox(spacing=12)
+        left = QWidget()
+        left_box = vbox(left, margin=0, spacing=8)
+        wp_title = QLabel("ARBETSPAKET")
+        wp_title.setObjectName("Dim")
+        left_box.addWidget(wp_title)
+        self.wp_list = WorkPackageList(self._open_wp)
+        self.wp_list.setMinimumHeight(260)
+        left_box.addWidget(self.wp_list)
+        right = QWidget()
+        right_box = vbox(right, margin=0, spacing=8)
+        self.agent_panel = AgentPanel()
+        right_box.addWidget(self.agent_panel)
+        self.heartbeat = QLabel("")
+        self.heartbeat.setObjectName("Dim")
+        right_box.addWidget(self.heartbeat)
+        right_box.addStretch(1)
+        body.addWidget(left, 3)
+        body.addWidget(right, 2)
+        box.addLayout(body)
+
+        actions = hbox(spacing=10)
+        self.resume_button = QPushButton("ÅTERUPPTA")
+        self.resume_button.setObjectName("Primary")
+        self.stop_button = QPushButton("STOPPA")
+        self.stop_button.setObjectName("Warn")
+        self.cancel_button = QPushButton("AVBRYT KÖRNINGEN")
+        self.cancel_button.setObjectName("Danger")
+        self.result_button = QPushButton("VISA RESULTAT")
+        self.result_button.setObjectName("Success")
+        actions.addWidget(self.result_button)
+        actions.addWidget(self.resume_button)
+        actions.addWidget(self.stop_button)
+        actions.addWidget(self.cancel_button)
+        actions.addStretch(1)
+        box.addLayout(actions)
+
+        self.timeline_disclosure = Disclosure("Visa händelser")
+        self.timeline = Timeline()
+        self.timeline.setMinimumHeight(220)
+        self.timeline_disclosure.content_box.addWidget(self.timeline)
+        box.addWidget(self.timeline_disclosure)
+
+        tech = Disclosure("Visa tekniska detaljer")
+        self.tech_run = KeyValueRow("Run id")
+        self.tech_next = KeyValueRow("Next action")
+        self.tech_workspace = KeyValueRow("Projektrot")
+        self.tech_start = KeyValueRow("Starttid")
+        for row in (self.tech_run, self.tech_next, self.tech_workspace, self.tech_start):
+            tech.content_box.addWidget(row)
+        box.addWidget(tech)
+        box.addStretch(1)
+
+        self.result_button.clicked.connect(self._show_result)
+        self.resume_button.clicked.connect(self._resume)
+        self.stop_button.clicked.connect(self._stop)
+        self.cancel_button.clicked.connect(self._cancel)
+
+    # ---------------------------------------------------------------- loading
+
+    def load(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.app.invoker.run(
+            lambda: self.app.services.run_detail(run_id),
+            on_done=self._render,
+            on_error=lambda msg, tech: self.app.show_error(
+                "Körningen kunde inte läsas", msg, tech
+            ),
+        )
+
+    def refresh_if_current(self, run_id: str | None = None) -> None:
+        if self.run_id and (run_id is None or run_id == self.run_id):
+            self.load(self.run_id)
+
+    def _render(self, detail: RunDetail) -> None:
+        run = detail.run
+        palette = self.app.palette_map
+        self.title.setText(run.project_name)
+        self.state_chip.set_palette(palette)
+        self.state_chip.set_status(run.state_label, run.tone)
+        parts = [
+            "Autonom exekvering" if run.kind == "EXECUTION" else "Bootstrap",
+            run.progress_text,
+            f"Elapsed: {run.elapsed}",
+            f"Nästa steg: {run.next_action_label}",
+        ]
+        self.summary.setText("  ·  ".join(part for part in parts if part))
+
+        blocker = run.blocker
+        self.blocked_card.setVisible(blocker is not None)
+        if blocker is not None:
+            self.blocked_what.setText(blocker.what_happened or blocker.reason_label)
+            self.blocked_tried.setText(
+                "\n".join(blocker.already_tried) or "Automatiska reparationsförsök, se händelser."
+            )
+            self.blocked_needed.setText(blocker.needed_from_owner)
+
+        self.wp_list.set_work_packages(list(run.work_packages), palette)
+        working: dict[str, str] = {}
+        for wp in run.work_packages:
+            if wp.engine and wp.state in {"RUNNING", "TESTING", "REPAIRING", "REVIEWING"}:
+                working[wp.engine] = f"{wp.number} — {wp.state_label.lower()}"
+        self.agent_panel.set_engines(
+            self.app.services.engine_vms(working=working), palette
+        )
+        if run.runner_active:
+            self.heartbeat.setText(
+                f"Övervakare aktiv  ·  heartbeat {format_age(run.runner_heartbeat)} sedan"
+            )
+        elif run.kind == "EXECUTION" and run.state in {"PLANNED", "RUNNING", "VERIFYING"}:
+            self.heartbeat.setText("Ingen aktiv körningsprocess — ÅTERUPPTA för att fortsätta.")
+        else:
+            self.heartbeat.setText("")
+
+        self.timeline.set_events(list(detail.events))
+        self.tech_run.set_value(run.run_id)
+        self.tech_next.set_value(run.next_action or "—")
+        self.tech_workspace.set_value(run.workspace)
+        self.tech_start.set_value(format_datetime(run.started_at))
+
+        is_execution = run.kind == "EXECUTION"
+        terminal = run.state in {"COMPLETE", "FAILED", "CANCELLED"}
+        self.result_button.setVisible(
+            is_execution and run.state == "AWAITING_OWNER_RESULT_TEST"
+        )
+        self.stop_button.setVisible(is_execution and not terminal and run.runner_active)
+        self.cancel_button.setVisible(not terminal)
+        can_resume = (
+            is_execution
+            and not terminal
+            and not run.runner_active
+            and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}
+        )
+        self.resume_button.setVisible(can_resume)
+
+    # ---------------------------------------------------------------- actions
+
+    def _open_wp(self, wp: WorkPackageVM) -> None:
+        WorkPackageDialog(self, wp).exec()
+
+    def _show_result(self) -> None:
+        if self.run_id:
+            self.app.show_result(self.run_id)
+
+    def _resume(self) -> None:
+        if not self.run_id:
+            return
+        run_id = self.run_id
+        services = self.app.services
+        self.app.invoker.run(
+            lambda: services.resume_execution(run_id),
+            on_done=lambda pid: (
+                self.app.toast(f"Körningen återupptas (process {pid})."),
+                self.load(run_id),
+            ),
+            on_error=lambda msg, tech: self.app.show_error(
+                "Kunde inte återuppta", msg, tech
+            ),
+        )
+
+    def _stop(self) -> None:
+        if not self.run_id:
+            return
+        if not self.app.confirm(
+            "STOPPA",
+            "Körningen stoppas säkert och avslutas med CANCELLED. "
+            "Redan verifierat arbete finns kvar i projektmappen. Fortsätt?",
+        ):
+            return
+        run_id = self.run_id
+        services = self.app.services
+        self.app.invoker.run(
+            lambda: services.stop_execution(run_id, services.actor_label()),
+            on_done=lambda _run: (
+                self.app.toast("Stopp begärt — körningen avslutas."),
+                self.load(run_id),
+            ),
+            on_error=lambda msg, tech: self.app.show_error("Kunde inte stoppa", msg, tech),
+        )
+
+    def _cancel(self) -> None:
+        if not self.run_id:
+            return
+        if not self.app.confirm(
+            "AVBRYT KÖRNINGEN",
+            "Körningen avslutas med CANCELLED. Detta kan inte ångras. Fortsätt?",
+        ):
+            return
+        run_id = self.run_id
+        services = self.app.services
+
+        def do_cancel():
+            raw = services.run_store.get(run_id)
+            if raw.get("skill-id") == "project.execute.v1":
+                return services.stop_execution(run_id, services.actor_label())
+            return services.cancel_bootstrap(run_id, services.actor_label())
+
+        self.app.invoker.run(
+            lambda: do_cancel(),
+            on_done=lambda _run: (
+                self.app.toast("Körningen avbröts."),
+                self.load(run_id),
+                self.app.refresh_now(),
+            ),
+            on_error=lambda msg, tech: self.app.show_error("Kunde inte avbryta", msg, tech),
+        )
