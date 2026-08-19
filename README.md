@@ -8,13 +8,21 @@ README är ett icke-normerande index. Definitionernas framtida normerande betyde
 
 ### Start
 
-Krav: Windows och Python 3.10 eller senare. Codex CLI krävs för verkliga understanding- och verification-körningar.
+Krav: Windows och Python 3.10 eller senare med PySide6. Codex CLI krävs för verkliga understanding- och verification-körningar; Claude/Grok CLI används för autonom exekvering.
+
+Normal användning — dubbelklicka:
+
+    START-KIM-OS.cmd
+
+Det öppnar det grafiska Command Center ([dokumentation](docs/runtime/COMMAND-CENTER-V0.1.md)). En valfri skrivbordsgenväg skapas med `CREATE-DESKTOP-SHORTCUT.ps1`.
+
+Terminal-CLI:t finns kvar som fallback/diagnostik och arbetar mot samma state:
 
 ```powershell
 .\kim-os.ps1
 ```
 
-Launchern hittar `py -3` eller `python`, ändrar inte global PowerShell-policy och installerar ingenting. `kim-os.cmd` är en tunn dubbelklicks-wrapper; PowerShell-scriptet är canonical launcher.
+Launchern hittar `py -3` eller `python`, ändrar inte global PowerShell-policy och installerar ingenting. `kim-os.cmd` är en tunn dubbelklicks-wrapper; PowerShell-scriptet är canonical CLI-launcher.
 
 ### Vad som fungerar
 
