@@ -57,6 +57,17 @@ ren observability) samt `config/gui.json` (tema, ofarliga preferenser).
    BLOCKED om ingen giltig ändringsplan kan produceras) och runnern
    kör den autonoma loopen igen. Verifierat arbete återanvänds.
 
+## Städning: arkivera och ta bort
+
+- **ARKIVERA** (körning eller helt projekt) döljer avslutade körningar från
+  arbetsvyerna. Ingenting raderas: ledger, kvitton och arbetspaket finns
+  kvar och visas under Historik med "Visa arkiverade". Aktiva körningar kan
+  inte arkiveras — avsluta dem först.
+- **TA BORT PROJEKTMAPP** flyttar projektets mapp till Papperskorgen
+  (ångerbart där) och arkiverar körningarna. Kräver att alla projektets
+  körningar är avslutade; state root och KIM OS-repot kan aldrig väljas.
+  Ingen hård radering finns i Command Center.
+
 ## Stängning, krasch, omstart
 
 - Stängs GUI:t fortsätter en autonom körning i `kim_os.exec_runner`
