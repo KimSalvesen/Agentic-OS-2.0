@@ -16,5 +16,9 @@ $shortcut.TargetPath = $target
 $shortcut.WorkingDirectory = $repoRoot
 $shortcut.Description = 'KIM / CADCAM AGENTIC OS - Command Center'
 $shortcut.WindowStyle = 7  # minimized console flash
+$icon = Join-Path $repoRoot 'assets\kim-os.ico'
+if (Test-Path $icon) {
+    $shortcut.IconLocation = "$icon,0"
+}
 $shortcut.Save()
 Write-Host "Genvag skapad: $shortcutPath"

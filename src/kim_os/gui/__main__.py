@@ -23,6 +23,11 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("KIM OS Command Center")
+    icon_path = repo_root / "assets" / "kim-os.ico"
+    if icon_path.is_file():
+        from PySide6.QtGui import QIcon
+
+        app.setWindowIcon(QIcon(str(icon_path)))
     window = MainWindow(services)
     window.show()
     return app.exec()
