@@ -223,10 +223,16 @@ class RunDetailView(QWidget):
         self.cancel_button.setObjectName("Danger")
         self.result_button = QPushButton("VISA RESULTAT")
         self.result_button.setObjectName("Success")
+        self.archive_button = QPushButton("ARKIVERA")
+        self.archive_button.setObjectName("Ghost")
+        self.unarchive_button = QPushButton("ÅTERSTÄLL FRÅN ARKIV")
+        self.unarchive_button.setObjectName("Ghost")
         actions.addWidget(self.result_button)
         actions.addWidget(self.resume_button)
         actions.addWidget(self.stop_button)
         actions.addWidget(self.cancel_button)
+        actions.addWidget(self.archive_button)
+        actions.addWidget(self.unarchive_button)
         actions.addStretch(1)
         box.addLayout(actions)
 
@@ -250,6 +256,8 @@ class RunDetailView(QWidget):
         self.resume_button.clicked.connect(self._resume)
         self.stop_button.clicked.connect(self._stop)
         self.cancel_button.clicked.connect(self._cancel)
+        self.archive_button.clicked.connect(self._archive)
+        self.unarchive_button.clicked.connect(self._unarchive)
 
     # ---------------------------------------------------------------- loading
 
@@ -349,7 +357,15 @@ class RunDetailView(QWidget):
             and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}
         )
         self.resume_button.setVisible(can_resume)
-        for button in (self.resume_button, self.stop_button, self.cancel_button):
+        self.archive_button.setVisible(terminal and not run.archived)
+        self.unarchive_button.setVisible(run.archived)
+        for button in (
+            self.resume_button,
+            self.stop_button,
+            self.cancel_button,
+            self.archive_button,
+            self.unarchive_button,
+        ):
             button.setEnabled(not self._action_busy)
         if self.app.show_technical:
             for disclosure in (self.timeline_disclosure,):
@@ -360,6 +376,52 @@ class RunDetailView(QWidget):
 
     def _open_wp(self, wp: WorkPackageVM) -> None:
         WorkPackageDialog(self, wp).exec()
+
+    def _archive(self) -> None:
+        if not self.run_id or self._action_busy:
+            return
+        if not self.app.confirm(
+            "ARKIVERA",
+            "Körningen döljs från arbetsvyerna men all historik, alla kvitton "
+            "och hela händelseloggen finns kvar under Historik. Fortsätt?",
+        ):
+            return
+        run_id = self.run_id
+        services = self.app.services
+        self._set_action_busy(True)
+        self.app.invoker.run(
+            lambda: services.archive_run(run_id, services.actor_label()),
+            on_done=lambda _r: (
+                self._set_action_busy(False),
+                self.app.toast("Körningen arkiverades."),
+                self.load(run_id),
+                self.app.refresh_now(),
+            ),
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Kunde inte arkivera", msg, tech),
+            ),
+        )
+
+    def _unarchive(self) -> None:
+        if not self.run_id or self._action_busy:
+            return
+        run_id = self.run_id
+        services = self.app.services
+        self._set_action_busy(True)
+        self.app.invoker.run(
+            lambda: services.unarchive_run(run_id, services.actor_label()),
+            on_done=lambda _r: (
+                self._set_action_busy(False),
+                self.app.toast("Körningen återställdes från arkivet."),
+                self.load(run_id),
+                self.app.refresh_now(),
+            ),
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Kunde inte återställa", msg, tech),
+            ),
+        )
 
     def _show_result(self) -> None:
         if self.run_id:

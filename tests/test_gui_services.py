@@ -297,6 +297,76 @@ class RunnerGuardTests(ServicesTestBase):
             self.assertIn(run_id, arguments)
 
 
+class ArchiveAndRemovalTests(ServicesTestBase):
+    def test_archive_requires_terminal_state(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("arch-active")
+        with self.assertRaises(Exception):
+            services.archive_run(run_id, self.actor)
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        services.archive_run(run_id, self.actor)
+        self.assertTrue(services.is_archived(run_id))
+
+    def test_archived_run_leaves_projects_but_stays_in_history(self):
+        services = self.make_services()
+        _, run_id, target = self.awaiting_result_run("arch-visibility")
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        before = services.snapshot()
+        self.assertTrue(
+            any(p.workspace == str(target) for p in before.projects)
+        )
+        services.archive_run(run_id, self.actor)
+        # Bootstrap run of the same workspace is still visible; archive it too.
+        for run in services._workspace_runs(str(target)):
+            if not services.is_archived(run["run-id"]):
+                services.archive_run(run["run-id"], self.actor)
+        after = services.snapshot()
+        self.assertFalse(any(p.workspace == str(target) for p in after.projects))
+        archived = [run for run in after.runs if run.run_id == run_id]
+        self.assertEqual(1, len(archived))
+        self.assertTrue(archived[0].archived)
+        # Canonical records untouched: ledger and receipt still readable.
+        self.assertGreater(len(services.ledger.read(run_id)), 0)
+        self.assertIsNotNone(services._latest_receipt_vm(run_id))
+
+    def test_unarchive_restores_visibility(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("arch-restore")
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        services.archive_run(run_id, self.actor)
+        services.unarchive_run(run_id, self.actor)
+        self.assertFalse(services.is_archived(run_id))
+
+    def test_archive_project_refuses_active_runs(self):
+        services = self.make_services()
+        _, run_id, target = self.awaiting_result_run("arch-proj-active")
+        with self.assertRaises(Exception):
+            services.archive_project(str(target), self.actor)
+
+    def test_delete_project_folder_guards_and_recycles(self):
+        services = self.make_services()
+        _, run_id, target = self.awaiting_result_run("delete-proj")
+        # Active run: refused.
+        with self.assertRaises(Exception):
+            services.delete_project_folder(str(target), self.actor)
+        services.owner_result_decision(run_id, self.actor, "ACCEPT_RESULT")
+        recycled = []
+        with mock.patch.object(
+            CommandCenter, "_recycle", staticmethod(lambda path: recycled.append(path))
+        ):
+            services.delete_project_folder(str(target), self.actor)
+        self.assertEqual([Path(str(target)).resolve(strict=False)], recycled)
+        for run in services._workspace_runs(str(target)):
+            self.assertTrue(services.is_archived(run["run-id"]))
+
+    def test_delete_refuses_unknown_and_protected_paths(self):
+        services = self.make_services()
+        with self.assertRaises(Exception):
+            services.delete_project_folder(str(self.base / "not-a-project"), self.actor)
+        with self.assertRaises(Exception):
+            services.delete_project_folder(str(services.paths.root), self.actor)
+
+
 class DefaultsTests(ServicesTestBase):
     def test_first_start_enables_autonomous_default_once(self):
         services = self.make_services()

@@ -72,9 +72,17 @@ class HistoryView(QWidget):
         self.app = app
         self._receipts: list[ReceiptVM] = []
         outer = vbox(self, margin=24, spacing=12)
+        from PySide6.QtWidgets import QCheckBox, QHBoxLayout
+
+        head = QHBoxLayout()
         runs_label = QLabel("KÖRNINGAR")
         runs_label.setObjectName("Dim")
-        outer.addWidget(runs_label)
+        self.show_archived = QCheckBox("Visa arkiverade")
+        self.show_archived.toggled.connect(lambda _c: self._invalidate())
+        head.addWidget(runs_label)
+        head.addStretch(1)
+        head.addWidget(self.show_archived)
+        outer.addLayout(head)
         self.runs_table = QTableWidget(0, 4)
         self.runs_table.setHorizontalHeaderLabels(["Projekt", "Typ", "Status", "Startad"])
         self.runs_table.horizontalHeader().setStretchLastSection(True)
@@ -101,9 +109,18 @@ class HistoryView(QWidget):
         outer.addWidget(self.receipts_table, 2)
         self._runs: list = []
 
+    def _invalidate(self) -> None:
+        self._last_key = None
+        if self.app.current_snapshot is not None:
+            self.refresh(self.app.current_snapshot)
+
     def refresh(self, snapshot: SnapshotVM) -> None:
         runs = sorted(snapshot.runs, key=lambda r: str(r.started_at or ""), reverse=True)
-        key = tuple((run.run_id, run.state, run.updated_at) for run in runs)
+        if not self.show_archived.isChecked():
+            runs = [run for run in runs if not run.archived]
+        key = tuple(
+            (run.run_id, run.state, run.updated_at, run.archived) for run in runs
+        )
         if key == getattr(self, "_last_key", None):
             return
         self._last_key = key
@@ -111,8 +128,9 @@ class HistoryView(QWidget):
         self.runs_table.setRowCount(len(runs))
         for row, run in enumerate(runs):
             kind = "Bootstrap" if run.kind == "BOOTSTRAP" else "Exekvering"
+            status = run.state_label + ("  (arkiverad)" if run.archived else "")
             for column, value in enumerate(
-                (run.project_name, kind, run.state_label, format_datetime(run.started_at))
+                (run.project_name, kind, status, format_datetime(run.started_at))
             ):
                 item = QTableWidgetItem(value)
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)

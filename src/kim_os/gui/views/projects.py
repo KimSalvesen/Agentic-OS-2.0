@@ -113,6 +113,24 @@ class ProjectDetailView(QWidget):
         actions.addStretch(1)
         box.addLayout(actions)
 
+        cleanup = hbox(spacing=10)
+        self.archive_project = QPushButton("ARKIVERA PROJEKT")
+        self.archive_project.setObjectName("Ghost")
+        self.delete_project = QPushButton("TA BORT PROJEKTMAPP")
+        self.delete_project.setObjectName("Danger")
+        cleanup.addWidget(self.archive_project)
+        cleanup.addWidget(self.delete_project)
+        cleanup.addStretch(1)
+        box.addLayout(cleanup)
+        cleanup_note = QLabel(
+            "Arkivering döljer projektet från arbetsvyerna — historik och kvitton "
+            "finns kvar under Historik. Ta bort flyttar projektmappen till "
+            "Papperskorgen (kan ångras där) och kräver att alla körningar är avslutade."
+        )
+        cleanup_note.setObjectName("Dim")
+        cleanup_note.setWordWrap(True)
+        box.addWidget(cleanup_note)
+
         history_title = QLabel("KÖRNINGSHISTORIK")
         history_title.setObjectName("Dim")
         box.addWidget(history_title)
@@ -124,6 +142,8 @@ class ProjectDetailView(QWidget):
         self.open_latest.clicked.connect(self._open_latest)
         self.open_app.clicked.connect(self._open_app)
         self.open_folder.clicked.connect(self._open_folder)
+        self.archive_project.clicked.connect(self._archive_project)
+        self.delete_project.clicked.connect(self._delete_project)
 
     def load(self, workspace: str) -> None:
         self.workspace = workspace
@@ -200,3 +220,53 @@ class ProjectDetailView(QWidget):
             self.app.services.open_folder(self._project.workspace)
         except Exception as exc:
             self.app.show_error("Mappen kunde inte öppnas", str(exc))
+
+    def _archive_project(self) -> None:
+        if not self._project:
+            return
+        project = self._project
+        if not self.app.confirm(
+            "ARKIVERA PROJEKT",
+            f"Alla avslutade körningar för {project.name} döljs från arbetsvyerna. "
+            "Historik, kvitton och händelseloggar finns kvar under Historik. "
+            "Projektmappen på disk rörs inte. Fortsätt?",
+        ):
+            return
+        services = self.app.services
+        self.app.invoker.run(
+            lambda: services.archive_project(project.workspace, services.actor_label()),
+            on_done=lambda count: (
+                self.app.toast(f"{count} körning(ar) arkiverades."),
+                self.app.refresh_now(),
+                self.app.navigate("projects"),
+            ),
+            on_error=lambda msg, tech: self.app.show_error(
+                "Kunde inte arkivera projektet", msg, tech
+            ),
+        )
+
+    def _delete_project(self) -> None:
+        if not self._project:
+            return
+        project = self._project
+        if not self.app.confirm(
+            "TA BORT PROJEKTMAPP",
+            f"Mappen\n\n{project.workspace}\n\nflyttas till Papperskorgen och kan "
+            "återställas därifrån. Körningshistoriken i KIM OS arkiveras men "
+            "raderas aldrig. Alla körningar måste vara avslutade. Fortsätt?",
+        ):
+            return
+        services = self.app.services
+        self.app.invoker.run(
+            lambda: services.delete_project_folder(
+                project.workspace, services.actor_label()
+            ),
+            on_done=lambda path: (
+                self.app.toast(f"Projektmappen flyttades till Papperskorgen: {path}"),
+                self.app.refresh_now(),
+                self.app.navigate("projects"),
+            ),
+            on_error=lambda msg, tech: self.app.show_error(
+                "Kunde inte ta bort projektmappen", msg, tech
+            ),
+        )

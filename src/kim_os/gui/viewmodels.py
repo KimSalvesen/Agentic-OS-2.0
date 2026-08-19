@@ -259,6 +259,7 @@ class RunVM:
     is_active: bool
     bootstrap_run_id: str | None = None
     planner_engine: str | None = None
+    archived: bool = False
 
     @property
     def progress_text(self) -> str:
@@ -273,6 +274,7 @@ def run_vm(
     wp_records: dict[str, dict[str, Any]] | None = None,
     runner_status: dict[str, Any] | None = None,
     runner_active: bool = False,
+    archived: bool = False,
     now: datetime | None = None,
 ) -> RunVM:
     skill = str(run.get("skill-id", ""))
@@ -347,6 +349,7 @@ def run_vm(
         is_active=active,
         bootstrap_run_id=run.get("bootstrap-run-id"),
         planner_engine=planner_engine,
+        archived=archived,
     )
 
 
@@ -741,7 +744,8 @@ def snapshot_vm(runs: list[RunVM], *, now: datetime | None = None) -> SnapshotVM
         if executions
         else None
     )
-    projects = projects_from_runs(runs)
+    # Archived runs stay readable in Historik but leave the working views.
+    projects = projects_from_runs([run for run in runs if not run.archived])
     active_projects = {run.workspace for run in active}
     return SnapshotVM(
         system_status=status,

@@ -108,7 +108,12 @@ class CommandCenter:
                 runner_status = read_runner_status(self.paths, raw["run-id"])
                 runner_active = is_runner_active(runner_status)
             runs.append(
-                vm.run_vm(raw, runner_status=runner_status, runner_active=runner_active)
+                vm.run_vm(
+                    raw,
+                    runner_status=runner_status,
+                    runner_active=runner_active,
+                    archived=self.is_archived(raw["run-id"]),
+                )
             )
         return vm.snapshot_vm(runs)
 
@@ -123,6 +128,7 @@ class CommandCenter:
             wp_records=wp_records,
             runner_status=runner_status,
             runner_active=is_runner_active(runner_status),
+            archived=self.is_archived(run_id),
         )
         contract = None
         try:
@@ -441,6 +447,144 @@ class CommandCenter:
             close_fds=True,
         )
         return process.pid
+
+    # ------------------------------------------------- archive and removal
+
+    TERMINAL_STATES = frozenset({"COMPLETE", "FAILED", "CANCELLED", "SUPERSEDED"})
+
+    def _archive_path(self, run_id: str):
+        return self.paths.run(run_id) / "owner-archive.json"
+
+    def is_archived(self, run_id: str) -> bool:
+        record = self._safe_json(self._archive_path(run_id))
+        return bool(record and record.get("archived") is True)
+
+    def archive_run(self, run_id: str, actor: str) -> None:
+        """Hide a finished run from the working views.
+
+        Archiving is owner-visibility metadata only: the run's ledger,
+        receipts and work packages stay untouched and fully readable under
+        Historik. Only terminal runs can be archived — anything the system
+        or the owner still owes a decision stays visible."""
+
+        run = self.run_store.get(run_id)
+        if run.get("current-state") not in self.TERMINAL_STATES:
+            raise KimOSError(
+                "Endast avslutade körningar kan arkiveras. Avsluta körningen "
+                "först (ACCEPTERA/AVVISA/AVBRYT)."
+            )
+        from ..util import utc_now, write_json_projection
+
+        write_json_projection(
+            self._archive_path(run_id),
+            {"archived": True, "at": utc_now(), "actor-label": actor},
+        )
+
+    def unarchive_run(self, run_id: str, actor: str) -> None:
+        from ..util import utc_now, write_json_projection
+
+        write_json_projection(
+            self._archive_path(run_id),
+            {"archived": False, "at": utc_now(), "actor-label": actor},
+        )
+
+    def archive_project(self, workspace: str, actor: str) -> int:
+        """Archive every run of a project; refuses while any run is active."""
+
+        runs = self._workspace_runs(workspace)
+        if not runs:
+            raise KimOSError(f"Inga körningar hittades för {workspace}")
+        active = [
+            run["run-id"]
+            for run in runs
+            if run.get("current-state") not in self.TERMINAL_STATES
+        ]
+        if active:
+            raise KimOSError(
+                "Projektet har körningar som inte är avslutade. Avsluta dem "
+                f"först: {', '.join(active)}"
+            )
+        for run in runs:
+            self.archive_run(run["run-id"], actor)
+        return len(runs)
+
+    def delete_project_folder(self, workspace: str, actor: str) -> str:
+        """Move a project's workspace folder to the Recycle Bin (reversible).
+
+        Nothing is hard-deleted: the folder can be restored from Papperskorgen
+        and the canonical run history stays intact. Guards: the path must be a
+        known project workspace, every run of it must be terminal, and the
+        state root/repo can never be targeted."""
+
+        runs = self._workspace_runs(workspace)
+        if not runs:
+            raise KimOSError(
+                f"Sökvägen är inte en känd KIM OS-projektrot: {workspace}"
+            )
+        active = [
+            run["run-id"]
+            for run in runs
+            if run.get("current-state") not in self.TERMINAL_STATES
+        ]
+        if active:
+            raise KimOSError(
+                "Projektet har körningar som inte är avslutade. Avsluta dem "
+                f"först: {', '.join(active)}"
+            )
+        target = Path(workspace).resolve(strict=False)
+        for forbidden in (self.paths.root, self.repo_root):
+            if target == forbidden.resolve(strict=False):
+                raise KimOSError("Denna mapp kan aldrig tas bort härifrån.")
+        if not target.is_dir():
+            raise KimOSError(f"Mappen finns inte längre: {target}")
+        self._recycle(target)
+        for run in runs:
+            self.archive_run(run["run-id"], actor)
+        return str(target)
+
+    def _workspace_runs(self, workspace: str) -> list[dict[str, Any]]:
+        wanted = str(Path(workspace).resolve(strict=False))
+        return [
+            run
+            for run in self.run_store.list()
+            if str(Path(str(run.get("project-workspace", ""))).resolve(strict=False))
+            == wanted
+        ]
+
+    @staticmethod
+    def _recycle(target: Path) -> None:
+        """Send a folder to the Windows Recycle Bin via the shell API."""
+
+        if os.name != "nt":
+            raise KimOSError("Papperskorgen är endast tillgänglig på Windows.")
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR),
+                ("fFlags", ctypes.c_uint16),
+                ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", wintypes.LPVOID),
+                ("lpszProgressTitle", wintypes.LPCWSTR),
+            ]
+
+        FO_DELETE = 3
+        FOF_ALLOWUNDO = 0x0040
+        FOF_NOCONFIRMATION = 0x0010
+        FOF_SILENT = 0x0004
+        operation = SHFILEOPSTRUCTW()
+        operation.wFunc = FO_DELETE
+        operation.pFrom = str(target) + "\x00"  # double-null-terminated list
+        operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+        result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))  # type: ignore[attr-defined]
+        if result != 0 or operation.fAnyOperationsAborted:
+            raise KimOSError(
+                f"Mappen kunde inte flyttas till Papperskorgen (kod {result})."
+            )
 
     # ------------------------------------------------------------- helpers
 
