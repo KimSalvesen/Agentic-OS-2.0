@@ -27,10 +27,8 @@ class ResultsView(QWidget):
     def __init__(self, app) -> None:
         super().__init__()
         self.app = app
+        self._last_key: tuple | None = None
         outer = vbox(self, margin=24, spacing=12)
-        title = QLabel("Resultat")
-        title.setObjectName("H1")
-        outer.addWidget(title)
         subtitle = QLabel("RESULTAT SOM VÄNTAR PÅ TEST")
         subtitle.setObjectName("Dim")
         outer.addWidget(subtitle)
@@ -45,6 +43,13 @@ class ResultsView(QWidget):
         outer.addWidget(scroll, 1)
 
     def refresh(self, snapshot: SnapshotVM) -> None:
+        key = tuple(
+            (run.run_id, run.verification, run.updated_at)
+            for run in snapshot.results_waiting
+        )
+        if key == self._last_key:
+            return
+        self._last_key = key
         while self.cards_box.count():
             item = self.cards_box.takeAt(0)
             if item.widget():
@@ -108,14 +113,16 @@ class ResultDetailView(QWidget):
         self.sum_wps = KeyValueRow("Arbetspaket")
         self.sum_tests = KeyValueRow("Tester")
         self.sum_repairs = KeyValueRow("Reparationsloopar")
-        self.sum_engines = KeyValueRow("Motorer")
+        self.sum_planner = KeyValueRow("Planering")
+        self.sum_engines = KeyValueRow("Implementation")
         self.sum_reviews = KeyValueRow("Oberoende granskning")
-        self.sum_elapsed = KeyValueRow("Total tid")
+        self.sum_elapsed = KeyValueRow("Arbetstid")
         for row in (
             self.sum_verification,
             self.sum_wps,
             self.sum_tests,
             self.sum_repairs,
+            self.sum_planner,
             self.sum_engines,
             self.sum_reviews,
             self.sum_elapsed,
@@ -240,6 +247,13 @@ class ResultDetailView(QWidget):
                 f"{result.tests_passed} PASS ({result.tests_total} körningar)"
             )
             self.sum_repairs.set_value(str(result.repair_loops))
+            from .. import texts as _texts
+
+            self.sum_planner.set_value(
+                _texts.ENGINE_NAMES.get(run.planner_engine, run.planner_engine)
+                if run.planner_engine
+                else "KIM OS (deterministisk plan)"
+            )
             self.sum_engines.set_value(", ".join(result.engines_used) or "—")
             self.sum_reviews.set_value(", ".join(result.reviews_by) or "—")
             self.sum_elapsed.set_value(run.elapsed)

@@ -148,6 +148,15 @@ EVENT_LABELS = {
     "EXPERIMENTAL.ENVELOPE_REVOKED": "Godkännandet återkallades",
 }
 
+RUNNER_PHASE_LABELS = {
+    "STARTING": "startar",
+    "PLANNING": "planerar arbetspaket",
+    "PLANNING_CHANGE": "planerar ändring",
+    "EXECUTING": "exekverar",
+    "ENDED": "avslutad",
+    "ERROR": "fel — se logg",
+}
+
 NEXT_ACTION_LABELS = {
     "OWNER_RESULT_TEST": "Prova resultatet och fatta beslut",
     "OWNER_DECISION_REQUIRED": "Ditt beslut krävs",

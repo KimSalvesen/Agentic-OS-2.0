@@ -53,6 +53,18 @@ Krav:
 
 CONSTRAINTS = "offline; endast Python standardbibliotek; ingen nätverksåtkomst"
 
+# Ägarens (driverns) svar om KIM OS ställer verkligt blockerande frågor.
+OWNER_ANSWER = (
+    "Svar på blockerande fråga om testramverk: Välj alternativ A — använd "
+    "Python-standardbibliotekets unittest med testfall som även är "
+    "pytest-upptäckbara. Auktoritativt verifieringskommando: "
+    "python -m unittest discover -s tests -v. Inga tredjepartsberoenden alls; "
+    "kravet på 'pytest-tester' ersätts därmed av 'unittest-tester "
+    "(pytest-kompatibla)'. Alla övriga krav är oförändrade."
+)
+
+RESUME_BOOTSTRAP = os.environ.get("KIM_GUI_QUAL_RESUME", "").strip() or None
+
 
 def log(phase: str, **extra) -> None:
     record = {"at": time.strftime("%H:%M:%S"), "phase": phase, **extra}
@@ -105,29 +117,64 @@ def main() -> int:
         return 2
     shot(window, "q1-overview")
 
-    # ---- Nytt projekt via formuläret
-    window.navigate("new-project")
-    view = window.view_new_project
-    view.purpose.setPlainText(PURPOSE)
-    view.workspace.setText(str(WORKSPACE))
-    view.constraints.setPlainText(CONSTRAINTS)
-    log("UNDERSTANDING_STARTED", workspace=str(WORKSPACE))
-    view.analyze.click()
-    shot(window, "q2-understanding-live")
-    if not pump(
-        1500, lambda: window.stack.currentWidget() is window.view_contract
-    ):
-        log("FAIL", error=f"contract view never appeared; errors={errors}")
-        return 2
-    if not pump(30, lambda: bool(window.view_contract.tech_hash.value_label.text().strip("—"))):
-        log("FAIL", error="contract never rendered")
-        return 2
-    bootstrap_run_id = window.view_contract.run_id
+    def contract_rendered() -> bool:
+        return bool(window.view_contract.tech_hash.value_label.text().strip("—"))
+
+    if RESUME_BOOTSTRAP:
+        bootstrap_run_id = RESUME_BOOTSTRAP
+        log("RESUMING_BOOTSTRAP", run_id=bootstrap_run_id)
+        window.show_contract(bootstrap_run_id)
+        if not pump(30, contract_rendered):
+            log("FAIL", error="resumed contract never rendered")
+            return 2
+    else:
+        # ---- Nytt projekt via formuläret
+        window.navigate("new-project")
+        view = window.view_new_project
+        view.purpose.setPlainText(PURPOSE)
+        view.workspace.setText(str(WORKSPACE))
+        view.constraints.setPlainText(CONSTRAINTS)
+        log("UNDERSTANDING_STARTED", workspace=str(WORKSPACE))
+        view.analyze.click()
+        shot(window, "q2-understanding-live")
+        if not pump(
+            1500, lambda: window.stack.currentWidget() is window.view_contract
+        ):
+            log("FAIL", error=f"contract view never appeared; errors={errors}")
+            return 2
+        if not pump(30, contract_rendered):
+            log("FAIL", error="contract never rendered")
+            return 2
+        bootstrap_run_id = window.view_contract.run_id
     log("CONTRACT_READY", run_id=bootstrap_run_id)
     shot(window, "q3-contract")
 
+    # ---- Verkligt blockerande frågor besvaras som ägaren skulle: via
+    # BEGÄR ÄNDRING-flödet, vilket ger en ny immutable revision.
+    answer_rounds = 0
+    while not window.view_contract.approve.isEnabled() and answer_rounds < 3:
+        answer_rounds += 1
+        contract_vm = services.latest_contract(bootstrap_run_id)
+        log(
+            "BLOCKING_QUESTIONS",
+            round=answer_rounds,
+            questions=[
+                q.get("question_id", "?") for q in contract_vm.blocking_questions
+            ],
+        )
+        result = services.request_contract_change(
+            bootstrap_run_id, services.actor_label(), OWNER_ANSWER
+        )
+        new_revision = f"REVISION r{result.get('revision-number', '?')}"
+        window.view_contract.load(bootstrap_run_id)
+        if not pump(
+            30, lambda: window.view_contract.revision_chip.text() == new_revision
+        ):
+            log("FAIL", error=f"revision {new_revision} never rendered")
+            return 2
+        shot(window, f"q3-contract-r{result.get('revision-number', '?')}")
     if not window.view_contract.approve.isEnabled():
-        log("FAIL", error="approve disabled — blocking questions present")
+        log("FAIL", error="approve still disabled after answering blocking questions")
         return 2
 
     # ---- GODKÄNN OCH KÖR -> bootstrap + detached autonomous execution

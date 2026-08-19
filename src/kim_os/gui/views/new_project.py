@@ -34,10 +34,6 @@ class NewProjectView(QWidget):
         scroll.setWidget(inner)
         box = vbox(inner, margin=24, spacing=12)
 
-        title = QLabel("Nytt projekt")
-        title.setObjectName("H1")
-        box.addWidget(title)
-
         purpose_label = QLabel("VAD VILL DU SKAPA?")
         purpose_label.setObjectName("Dim")
         box.addWidget(purpose_label)

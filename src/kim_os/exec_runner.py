@@ -133,10 +133,13 @@ class _StatusWriter:
             pass
 
     def heartbeat(self, update: dict[str, Any]) -> None:
-        phase = str(update.get("phase") or self._last.get("phase") or "RUNNING")
+        # The coarse runner phase (PLANNING/EXECUTING/…) stays; per-work-package
+        # progress goes into detail so observers never mistake a WP state for
+        # the runner's own phase.
+        phase = str(self._last.get("phase") or "EXECUTING")
         detail = {
             key: update.get(key)
-            for key in ("wp-id", "engine-id", "attempt")
+            for key in ("wp-id", "engine-id", "attempt", "phase")
             if update.get(key) is not None
         }
         self.write(phase, force=False, **({"detail": detail} if detail else {}))

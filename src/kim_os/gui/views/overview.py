@@ -100,7 +100,10 @@ class OverviewView(QWidget):
             self.current_title.setText(current.project_name)
             self.current_state.set_status(current.state_label, current.tone)
             progress = current.progress_text
-            phase = f"Fas: {current.runner_phase}" if current.runner_phase else ""
+            phase_label = texts.RUNNER_PHASE_LABELS.get(
+                str(current.runner_phase), ""
+            )
+            phase = f"Fas: {phase_label}" if phase_label and current.runner_active else ""
             self.current_progress.setText(
                 "  ·  ".join(part for part in (progress, phase) if part)
             )
@@ -108,4 +111,13 @@ class OverviewView(QWidget):
             self.current_last_event.setText(
                 f"Senaste händelse: {current.last_event_label}"
             )
-        self.agent_panel.set_engines(self.app.current_engines, palette)
+        working: dict[str, str] = {}
+        if current is not None:
+            for wp in current.work_packages:
+                if wp.engine and wp.state in {"RUNNING", "TESTING", "REPAIRING", "REVIEWING"}:
+                    working[wp.engine] = f"{wp.number} — {wp.state_label.lower()}"
+            if current.planner_engine and current.state == "PLANNED":
+                working.setdefault(current.planner_engine, "Planering klar")
+        self.agent_panel.set_engines(
+            self.app.services.engine_vms(working=working), palette
+        )

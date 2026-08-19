@@ -258,6 +258,7 @@ class RunVM:
     runner_heartbeat: Any
     is_active: bool
     bootstrap_run_id: str | None = None
+    planner_engine: str | None = None
 
     @property
     def progress_text(self) -> str:
@@ -300,6 +301,21 @@ def run_vm(
         "BLOCKED",
         "VERIFICATION_FAILED",
     }
+    # A run that waits on the owner is not accruing work time: freeze the
+    # elapsed clock at the last state change instead of counting wall time.
+    elapsed_end = run.get("ended-at")
+    if elapsed_end is None and state in {
+        "AWAITING_OWNER_RESULT_TEST",
+        "AWAITING_OWNER_APPROVAL",
+        "BLOCKED",
+    }:
+        elapsed_end = run.get("updated-at")
+    planner = run.get("planner") or {}
+    planner_engine = (
+        str(planner.get("engine-id"))
+        if planner.get("source") == "ENGINE" and planner.get("engine-id")
+        else None
+    )
     return RunVM(
         run_id=str(run.get("run-id", "")),
         kind=kind,
@@ -314,7 +330,7 @@ def run_vm(
         ended_at=run.get("ended-at"),
         updated_at=run.get("updated-at"),
         elapsed=format_elapsed(
-            run.get("started-at") or run.get("created-at"), run.get("ended-at"), now=now
+            run.get("started-at") or run.get("created-at"), elapsed_end, now=now
         ),
         last_event=last_event,
         last_event_label=texts.EVENT_LABELS.get(last_event, last_event),
@@ -330,6 +346,7 @@ def run_vm(
         runner_heartbeat=(runner_status or {}).get("heartbeat-at"),
         is_active=active,
         bootstrap_run_id=run.get("bootstrap-run-id"),
+        planner_engine=planner_engine,
     )
 
 

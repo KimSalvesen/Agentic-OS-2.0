@@ -13,6 +13,7 @@ class DecisionsView(QWidget):
     def __init__(self, app) -> None:
         super().__init__()
         self.app = app
+        self._last_key: tuple | None = None
         outer = vbox(self, margin=24, spacing=12)
         title = QLabel("VÄNTAR PÅ DIG")
         title.setObjectName("H1")
@@ -28,6 +29,12 @@ class DecisionsView(QWidget):
         outer.addWidget(scroll, 1)
 
     def refresh(self, snapshot: SnapshotVM) -> None:
+        key = tuple(
+            (item.run_id, item.kind, item.waiting_text) for item in snapshot.decisions
+        )
+        if key == self._last_key:
+            return
+        self._last_key = key
         while self.cards_box.count():
             item = self.cards_box.takeAt(0)
             if item.widget():

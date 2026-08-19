@@ -12,10 +12,8 @@ class ProjectsView(QWidget):
     def __init__(self, app) -> None:
         super().__init__()
         self.app = app
+        self._last_key: tuple | None = None
         outer = vbox(self, margin=24, spacing=12)
-        title = QLabel("Projekt")
-        title.setObjectName("H1")
-        outer.addWidget(title)
         self.empty = QLabel("Inga projekt ännu. Skapa ett under Nytt projekt.")
         self.empty.setObjectName("Dim")
         outer.addWidget(self.empty)
@@ -27,6 +25,18 @@ class ProjectsView(QWidget):
         outer.addWidget(scroll, 1)
 
     def refresh(self, snapshot: SnapshotVM) -> None:
+        key = tuple(
+            (
+                project.workspace,
+                project.latest_run.state if project.latest_run else "",
+                len(project.runs),
+                project.open_decisions,
+            )
+            for project in snapshot.projects
+        )
+        if key == self._last_key:
+            return
+        self._last_key = key
         while self.cards_box.count():
             item = self.cards_box.takeAt(0)
             if item.widget():

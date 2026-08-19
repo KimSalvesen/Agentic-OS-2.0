@@ -32,10 +32,6 @@ class SettingsView(QWidget):
         outer.addWidget(scroll)
         box = vbox(inner, margin=24, spacing=12)
 
-        title = QLabel("Inställningar")
-        title.setObjectName("H1")
-        box.addWidget(title)
-
         core = Card()
         core_title = QLabel("KÖRNING")
         core_title.setObjectName("H2")

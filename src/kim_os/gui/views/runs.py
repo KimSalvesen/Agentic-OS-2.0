@@ -35,10 +35,8 @@ class RunsView(QWidget):
     def __init__(self, app) -> None:
         super().__init__()
         self.app = app
+        self._last_key: tuple | None = None
         outer = vbox(self, margin=24, spacing=12)
-        title = QLabel("Aktiva körningar")
-        title.setObjectName("H1")
-        outer.addWidget(title)
         self.empty = QLabel("Inga aktiva körningar.")
         self.empty.setObjectName("Dim")
         outer.addWidget(self.empty)
@@ -50,6 +48,13 @@ class RunsView(QWidget):
         outer.addWidget(scroll, 1)
 
     def refresh(self, snapshot) -> None:
+        key = tuple(
+            (run.run_id, run.state, run.updated_at, run.progress_text)
+            for run in snapshot.active_runs
+        )
+        if key == self._last_key:
+            return
+        self._last_key = key
         while self.cards_box.count():
             item = self.cards_box.takeAt(0)
             if item.widget():
@@ -138,6 +143,7 @@ class RunDetailView(QWidget):
         super().__init__()
         self.app = app
         self.run_id: str | None = None
+        self._rendered_key: tuple | None = None
         outer = vbox(self, margin=0, spacing=0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -257,11 +263,28 @@ class RunDetailView(QWidget):
         )
 
     def refresh_if_current(self, run_id: str | None = None) -> None:
-        if self.run_id and (run_id is None or run_id == self.run_id):
-            self.load(self.run_id)
+        """Follow live state while visible, but only reload on real change so
+
+        the work-package list and timeline do not flicker every poll."""
+
+        if not self.run_id or (run_id is not None and run_id != self.run_id):
+            return
+        snapshot = self.app.current_snapshot
+        if snapshot is not None:
+            current = next(
+                (run for run in snapshot.runs if run.run_id == self.run_id), None
+            )
+            if current is not None:
+                key = (current.updated_at, current.state, current.runner_heartbeat)
+                if key == self._rendered_key:
+                    return
+        self.load(self.run_id)
 
     def _render(self, detail: RunDetail) -> None:
         run = detail.run
+        if run.run_id != self.run_id:
+            return  # stale async result after the owner navigated elsewhere
+        self._rendered_key = (run.updated_at, run.state, run.runner_heartbeat)
         palette = self.app.palette_map
         self.title.setText(run.project_name)
         self.state_chip.set_palette(palette)

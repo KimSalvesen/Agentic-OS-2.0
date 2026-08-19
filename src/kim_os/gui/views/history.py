@@ -72,10 +72,6 @@ class HistoryView(QWidget):
         self.app = app
         self._receipts: list[ReceiptVM] = []
         outer = vbox(self, margin=24, spacing=12)
-        title = QLabel("Historik / Kvitton")
-        title.setObjectName("H1")
-        outer.addWidget(title)
-
         runs_label = QLabel("KÖRNINGAR")
         runs_label.setObjectName("Dim")
         outer.addWidget(runs_label)
@@ -107,6 +103,10 @@ class HistoryView(QWidget):
 
     def refresh(self, snapshot: SnapshotVM) -> None:
         runs = sorted(snapshot.runs, key=lambda r: str(r.started_at or ""), reverse=True)
+        key = tuple((run.run_id, run.state, run.updated_at) for run in runs)
+        if key == getattr(self, "_last_key", None):
+            return
+        self._last_key = key
         self._runs = runs
         self.runs_table.setRowCount(len(runs))
         for row, run in enumerate(runs):
