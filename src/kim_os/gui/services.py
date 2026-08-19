@@ -82,8 +82,11 @@ class CommandCenter:
 
     def _bootstrap(self) -> KimRuntime:
         if self._bootstrap_runtime is None:
+            from ..engines.codex import CodexAdapter
+
+            adapter = CodexAdapter(self.paths, self.repo_root, timeout_seconds=900)
             self._bootstrap_runtime = KimRuntime.create(
-                self.repo_root, state_root=self.paths.root
+                self.repo_root, state_root=self.paths.root, adapter=adapter
             )
         return self._bootstrap_runtime
 
@@ -433,8 +436,9 @@ class CommandCenter:
         workspace = Path(str(workspace_text)).resolve(strict=False)
         if not workspace.is_dir():
             return None
-        candidates = sorted(workspace.glob("START-*.cmd")) + sorted(
-            workspace.glob("START-*.bat")
+        candidates = sorted(
+            list(workspace.glob("START-*.cmd")) + list(workspace.glob("START-*.bat")),
+            key=lambda item: (len(item.name), item.name),
         )
         for candidate in candidates:
             resolved = candidate.resolve(strict=False)

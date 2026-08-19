@@ -128,6 +128,15 @@ class LauncherValidationTests(ServicesTestBase):
         self.assertIsNotNone(found)
         self.assertTrue(found.endswith("START-DEMO.cmd"))
 
+    def test_launcher_prefers_primary_over_cli_variant(self):
+        services = self.make_services()
+        workspace = self.base / "launcher-pref"
+        workspace.mkdir()
+        (workspace / "START-DEMO-CLI.cmd").write_text("@echo off\n", encoding="utf-8")
+        (workspace / "START-DEMO.cmd").write_text("@echo off\n", encoding="utf-8")
+        found = services.validated_launcher({"project-workspace": str(workspace)})
+        self.assertTrue(found.endswith("START-DEMO.cmd"))
+
     def test_no_launcher_without_start_file(self):
         services = self.make_services()
         workspace = self.base / "no-launcher"
