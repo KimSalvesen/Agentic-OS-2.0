@@ -926,6 +926,9 @@ class ExecutionRuntime:
             "command must be runnable inside its own work package's allowed "
             "paths; every remaining mandatory criterion must be covered or, "
             "only when physically unverifiable, listed in owner_parked_criteria. "
+            "A package's allowed paths must include every runtime artifact its "
+            "own work or verification commands can write (reports, outputs, "
+            "caches) — never list such paths in its forbidden_paths. "
             "The frozen acceptance criteria may never be weakened."
         )
         if change_input is not None:
