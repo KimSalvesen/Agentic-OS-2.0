@@ -20,7 +20,7 @@ from typing import Any, Callable, Protocol
 
 from .engines.router import EngineRouter, RoutingDecision
 from .errors import InvalidTransitionError
-from .util import hash_json, new_id, utc_now
+from .util import NO_WINDOW_CREATIONFLAGS, hash_json, new_id, utc_now
 from .workpackages import (
     TERMINAL_WP_STATES,
     budget_exhaustion,
@@ -345,6 +345,7 @@ class ExecutionSupervisor:
                     capture_output=True,
                     timeout=self.command_timeout_seconds,
                     check=False,
+                    creationflags=NO_WINDOW_CREATIONFLAGS,
                 )
                 exit_code = completed.returncode
                 try:

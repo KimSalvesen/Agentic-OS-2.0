@@ -12,7 +12,7 @@ from typing import Any
 
 from ..errors import NormalizedFailure
 from ..state import RuntimePaths
-from ..util import extract_json_object, hash_json, new_id, utc_now, write_json_immutable
+from ..util import NO_WINDOW_CREATIONFLAGS, extract_json_object, hash_json, new_id, utc_now, write_json_immutable
 from .base import EngineAdapter, EngineCapability, EngineResult
 
 _SUPPORTED_ROLES = ("UNDERSTANDING", "VERIFICATION", "REVIEW", "PLANNING")
@@ -55,6 +55,7 @@ class ClaudeAdapter(EngineAdapter):
             capture_output=True,
             timeout=15,
             check=False,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
         )
 
     def detect(self) -> EngineCapability:
@@ -259,6 +260,7 @@ class ClaudeAdapter(EngineAdapter):
                 timeout=self.timeout_seconds,
                 check=False,
                 cwd=invocation_dir,
+                creationflags=NO_WINDOW_CREATIONFLAGS,
             )
             stdout = self._decode_utf8(completed.stdout)
             stderr = self._decode_utf8(completed.stderr)

@@ -290,3 +290,31 @@ class EncodingBoundaryAuditTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubprocessWindowAuditTests(unittest.TestCase):
+    """No production subprocess may open a console window on Windows.
+
+    The GUI and the detached runner are console-less processes; a subprocess
+    started without creationflags pops a visible black window per invocation.
+    """
+
+    def test_all_production_subprocess_calls_declare_creationflags(self) -> None:
+        source_root = Path(__file__).resolve().parents[1] / "src" / "kim_os"
+        offenders: list[str] = []
+        for path in source_root.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "subprocess"
+                    and func.attr in {"run", "Popen"}
+                ):
+                    keywords = {keyword.arg for keyword in node.keywords}
+                    if "creationflags" not in keywords:
+                        offenders.append(f"{path}:{node.lineno}")
+        self.assertEqual([], offenders)

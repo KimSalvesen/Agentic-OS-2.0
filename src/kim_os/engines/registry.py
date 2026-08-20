@@ -36,6 +36,7 @@ class EngineRegistry:
                 capture_output=True,
                 timeout=10,
                 check=False,
+                creationflags=NO_WINDOW_CREATIONFLAGS,
             )
             version = (result.stdout or result.stderr).strip() or "UNKNOWN"
         except (OSError, subprocess.SubprocessError, UnicodeError):

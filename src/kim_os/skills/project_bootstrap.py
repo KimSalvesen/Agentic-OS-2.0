@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import ExistingProjectError, WorkspaceBoundaryError
-from ..util import hash_file, hash_json, is_within, safe_child, utc_now
+from ..util import NO_WINDOW_CREATIONFLAGS, hash_file, hash_json, is_within, safe_child, utc_now
 
 
 CANONICAL_FILES: dict[str, str] = {
@@ -339,6 +339,7 @@ class ProjectBootstrapSkill:
                 capture_output=True,
                 timeout=30,
                 check=False,
+                creationflags=NO_WINDOW_CREATIONFLAGS,
             )
         except UnicodeError as exc:
             raise RuntimeError("git init returned output that was not valid UTF-8") from exc

@@ -19,6 +19,12 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# Windows: a console-less process (pythonw GUI, detached runner) that starts a
+# console subprocess otherwise gets a visible black window per invocation.
+# Every production subprocess call passes these flags.
+NO_WINDOW_CREATIONFLAGS = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
+
 def new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4()}"
 
