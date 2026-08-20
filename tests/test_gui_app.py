@@ -179,6 +179,42 @@ class WindowAndNavigationTests(GuiTestBase):
         self.assertTrue(all(e.status in {"UNKNOWN", "UNAVAILABLE"} for e in engines))
 
 
+class ContractButtonFeedbackTests(GuiTestBase):
+    def test_approve_with_open_questions_answers_with_guidance(self):
+        """A click must never be silent: approve with open decisive questions
+
+        shows guidance instead of doing nothing, and never reaches the
+        canonical gate."""
+
+        services = self.make_services()
+        window = self.make_window(services)
+        target = self.base / "workspaces" / "questions"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        run_id = contract["run-id"]
+        window.show_contract(run_id)
+        self.assertTrue(
+            self.pump(10, lambda: getattr(window.view_contract, "contract", None) is not None)
+        )
+        # Simulate a revision with an open decisive question.
+        window.view_contract._open_questions = 1
+        window.view_contract.approve.setEnabled(True)
+        calls = []
+        with mock.patch.object(
+            CommandCenter, "approve_and_run", lambda *a, **k: calls.append(a)
+        ):
+            window.view_contract.approve.click()
+            self.pump(0.3)
+        self.assertEqual([], calls, "approve reached the runtime despite open questions")
+        self.assertTrue(self.errors, "no guidance was shown to the owner")
+        self.assertIn("Frågor kvar", self.errors[-1][0])
+
+
 class TrayBehaviorTests(GuiTestBase):
     class _FakeTray:
         def __init__(self):

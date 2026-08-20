@@ -192,6 +192,7 @@ class ContractView(QWidget):
         self._section("FRAMTIDA SYSTEMGATES", list(contract.future_gates))
         self._section("PROJEKTROT", [contract.workspace_root])
 
+        self._open_questions = len(contract.blocking_questions)
         if contract.blocking_questions:
             self.questions_card.setVisible(True)
             lines = []
@@ -202,10 +203,11 @@ class ContractView(QWidget):
                 "\n".join(lines)
                 + "\n\nBesvara frågorna via BEGÄR ÄNDRING innan godkännande."
             )
-            self.approve.setEnabled(False)
         else:
             self.questions_card.setVisible(False)
-            self.approve.setEnabled(True)
+        # The button stays clickable so a click always answers with guidance
+        # instead of silence; the canonical gate refuses regardless.
+        self.approve.setEnabled(not self._busy)
 
         self.tech_revision.set_value(contract.revision_id)
         self.tech_hash.set_value(contract.contract_hash)
@@ -224,15 +226,21 @@ class ContractView(QWidget):
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._busy = busy
-        for button in (self.change, self.reject, self.cancel):
+        for button in (self.approve, self.change, self.reject, self.cancel):
             button.setEnabled(not busy)
-        # Approve is only ever enabled by _render, which knows whether
-        # blocking questions remain in the freshly loaded revision.
-        self.approve.setEnabled(False)
         self.busy_label.setText(message)
 
     def _approve(self) -> None:
         if not self.run_id or self._busy:
+            return
+        if getattr(self, "_open_questions", 0):
+            self.app.show_error(
+                "Frågor kvar att besvara",
+                f"Kontraktet har {self._open_questions} obesvarad(e) avgörande "
+                "fråga(or) — se BEHÖVER DITT BESLUT längst ned. Klicka BEGÄR "
+                "ÄNDRING och skriv dina svar, så skapas en ny revision som kan "
+                "godkännas.",
+            )
             return
         autonomous = self.app.services.load_settings().get("autonomous-execution") is True
         disclosure = (

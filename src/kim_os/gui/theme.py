@@ -82,12 +82,20 @@ QPushButton {{
   border-radius: 7px; padding: 7px 16px; font-weight: 550;
 }}
 QPushButton:hover {{ background: {p['card-hover']}; }}
-QPushButton:disabled {{ color: {p['idle']}; }}
+QPushButton:pressed {{ background: {p['border']}; }}
+QPushButton:disabled {{ background: {p['surface']}; color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Primary {{ background: {p['accent']}; color: {p['accent-text']}; border: none; font-size: 11pt; padding: 10px 22px; }}
 QPushButton#Primary:hover {{ background: {p['working']}; }}
+QPushButton#Primary:pressed {{ background: {p['sidebar-active']}; }}
+QPushButton#Primary:disabled {{ background: {p['surface']}; color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Success {{ background: {p['ok']}; color: #ffffff; border: none; font-size: 11pt; padding: 10px 22px; }}
+QPushButton#Success:pressed {{ background: {p['sidebar-active']}; }}
+QPushButton#Success:disabled {{ background: {p['surface']}; color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Danger {{ background: {p['error']}; color: #ffffff; border: none; }}
+QPushButton#Danger:pressed {{ background: {p['sidebar-active']}; }}
+QPushButton#Danger:disabled {{ background: {p['surface']}; color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Warn {{ background: transparent; color: {p['waiting']}; border: 1px solid {p['waiting']}; }}
+QPushButton#Warn:disabled {{ color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Ghost {{ background: transparent; border: 1px solid {p['border']}; }}
 
 QPlainTextEdit, QLineEdit, QTextEdit {{
