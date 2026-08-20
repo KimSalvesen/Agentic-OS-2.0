@@ -196,9 +196,13 @@ class RunDetailView(QWidget):
         body = hbox(spacing=12)
         left = QWidget()
         left_box = vbox(left, margin=0, spacing=8)
-        wp_title = QLabel("ARBETSPAKET")
-        wp_title.setObjectName("Dim")
-        left_box.addWidget(wp_title)
+        self.wp_title = QLabel("ARBETSPAKET")
+        self.wp_title.setObjectName("Dim")
+        left_box.addWidget(self.wp_title)
+        self.bootstrap_info = QLabel("")
+        self.bootstrap_info.setWordWrap(True)
+        self.bootstrap_info.setVisible(False)
+        left_box.addWidget(self.bootstrap_info)
         self.wp_list = WorkPackageList(self._open_wp)
         self.wp_list.setMinimumHeight(260)
         left_box.addWidget(self.wp_list)
@@ -215,6 +219,8 @@ class RunDetailView(QWidget):
         box.addLayout(body)
 
         actions = hbox(spacing=10)
+        self.contract_button = QPushButton("ÖPPNA KONTRAKTET")
+        self.contract_button.setObjectName("Success")
         self.resume_button = QPushButton("ÅTERUPPTA")
         self.resume_button.setObjectName("Primary")
         self.stop_button = QPushButton("STOPPA")
@@ -227,6 +233,7 @@ class RunDetailView(QWidget):
         self.archive_button.setObjectName("Ghost")
         self.unarchive_button = QPushButton("ÅTERSTÄLL FRÅN ARKIV")
         self.unarchive_button.setObjectName("Ghost")
+        actions.addWidget(self.contract_button)
         actions.addWidget(self.result_button)
         actions.addWidget(self.resume_button)
         actions.addWidget(self.stop_button)
@@ -252,6 +259,7 @@ class RunDetailView(QWidget):
         box.addWidget(tech)
         box.addStretch(1)
 
+        self.contract_button.clicked.connect(self._show_contract)
         self.result_button.clicked.connect(self._show_result)
         self.resume_button.clicked.connect(self._resume)
         self.stop_button.clicked.connect(self._stop)
@@ -315,6 +323,33 @@ class RunDetailView(QWidget):
             )
             self.blocked_needed.setText(blocker.needed_from_owner)
 
+        is_bootstrap = run.kind == "BOOTSTRAP"
+        if is_bootstrap:
+            # Bootstrap runs have no work packages; show the contract state
+            # and the way forward instead of an empty panel.
+            self.wp_title.setText("KONTRAKT")
+            self.wp_list.setVisible(False)
+            self.bootstrap_info.setVisible(True)
+            if detail.contract is not None:
+                questions = len(detail.contract.blocking_questions)
+                lines = [f"Mål: {detail.contract.goal[:300]}"]
+                lines.append(f"Revision: {detail.contract.revision}")
+                if questions:
+                    lines.append(
+                        f"⚠ {questions} avgörande fråga(or) väntar på dina svar — "
+                        "öppna kontraktet och svara via BEGÄR ÄNDRING."
+                    )
+                else:
+                    lines.append("Inga öppna frågor.")
+                self.bootstrap_info.setText("\n".join(lines))
+            else:
+                self.bootstrap_info.setText(
+                    "Analysen har inte producerat något kontrakt ännu."
+                )
+        else:
+            self.wp_title.setText("ARBETSPAKET")
+            self.wp_list.setVisible(True)
+            self.bootstrap_info.setVisible(False)
         self.wp_list.set_work_packages(list(run.work_packages), palette)
         working: dict[str, str] = {}
         for wp in run.work_packages:
@@ -344,7 +379,10 @@ class RunDetailView(QWidget):
         self.tech_start.set_value(format_datetime(run.started_at))
 
         is_execution = run.kind == "EXECUTION"
-        terminal = run.state in {"COMPLETE", "FAILED", "CANCELLED"}
+        terminal = run.state in {"COMPLETE", "FAILED", "CANCELLED", "SUPERSEDED"}
+        self.contract_button.setVisible(
+            not is_execution and not terminal and detail.contract is not None
+        )
         self.result_button.setVisible(
             is_execution and run.state == "AWAITING_OWNER_RESULT_TEST"
         )
@@ -422,6 +460,10 @@ class RunDetailView(QWidget):
                 self.app.show_error("Kunde inte återställa", msg, tech),
             ),
         )
+
+    def _show_contract(self) -> None:
+        if self.run_id:
+            self.app.show_contract(self.run_id)
 
     def _show_result(self) -> None:
         if self.run_id:

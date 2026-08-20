@@ -158,6 +158,7 @@ RUNNER_PHASE_LABELS = {
 }
 
 NEXT_ACTION_LABELS = {
+    "ANSWER_DECISIVE_QUESTIONS": "Besvara avgörande frågor i kontraktet",
     "OWNER_RESULT_TEST": "Prova resultatet och fatta beslut",
     "OWNER_DECISION_REQUIRED": "Ditt beslut krävs",
     "EXECUTE": "Fortsätter automatiskt",

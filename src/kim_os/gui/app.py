@@ -21,9 +21,11 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QStackedWidget,
     QStatusBar,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -160,6 +162,25 @@ class MainWindow(QMainWindow):
         self.apply_theme()
         self.nav.setCurrentRow(0)
 
+        # System tray: closing the window while KIM OS works minimizes to the
+        # tray instead of disappearing; the detached runs continue either way.
+        self._force_quit = False
+        self.tray: QSystemTrayIcon | None = None
+        icon_path = self.services.repo_root / "assets" / "kim-os.ico"
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self.windowIcon(), self)
+            tray_menu = QMenu()
+            open_action = tray_menu.addAction("Öppna Command Center")
+            open_action.triggered.connect(self._restore_from_tray)
+            quit_action = tray_menu.addAction("Avsluta KIM OS")
+            quit_action.triggered.connect(self._quit_for_real)
+            self.tray.setContextMenu(tray_menu)
+            self.tray.setToolTip(texts.APP_TITLE)
+            self.tray.activated.connect(self._tray_activated)
+            self.tray.show()
+
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_INTERVAL_MS)
         self._timer.timeout.connect(self._poll)
@@ -286,6 +307,10 @@ class MainWindow(QMainWindow):
     def _distribute(self, snapshot: SnapshotVM) -> None:
         self.system_chip.set_palette(self.palette_map)
         self.system_chip.set_status(snapshot.system_status_label, snapshot.system_tone)
+        if self.tray is not None:
+            self.tray.setToolTip(
+                f"{texts.APP_TITLE} — {snapshot.system_status_label}"
+            )
         decisions = len(snapshot.decisions)
         row = self._nav_ids.index("decisions")
         label = dict(texts.NAV_ITEMS)["decisions"]
@@ -328,7 +353,50 @@ class MainWindow(QMainWindow):
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
 
+    # -------------------------------------------------------------- tray/close
+
+    def _tray_activated(self, reason) -> None:
+        if reason in {
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        }:
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_for_real(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def _system_is_working(self) -> bool:
+        snapshot = self.current_snapshot
+        if snapshot is None:
+            return False
+        if snapshot.system_status == "WORKING":
+            return True
+        return self.view_new_project.busy or getattr(self.view_contract, "_busy", False)
+
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        # While KIM OS works, closing minimizes to the tray instead of
+        # disappearing; runs continue in the detached runner either way.
+        if (
+            not self._force_quit
+            and self.tray is not None
+            and self._system_is_working()
+        ):
+            event.ignore()
+            self.hide()
+            self.tray.showMessage(
+                texts.APP_TITLE,
+                "KIM OS arbetar vidare i bakgrunden. Klicka på ikonen för att "
+                "öppna fönstret igen; Avsluta finns i högerklicksmenyn.",
+                QSystemTrayIcon.MessageIcon.Information,
+                6000,
+            )
+            return
         busy_work = None
         if self.view_new_project.busy:
             busy_work = "Projektanalysen"
@@ -343,5 +411,7 @@ class MainWindow(QMainWindow):
             ):
                 event.ignore()
                 return
+        if self.tray is not None:
+            self.tray.hide()
         # Autonomous runs live in the detached runner process and continue.
         event.accept()

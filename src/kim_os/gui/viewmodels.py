@@ -306,11 +306,15 @@ def run_vm(
     # A run that waits on the owner is not accruing work time: freeze the
     # elapsed clock at the last state change instead of counting wall time.
     elapsed_end = run.get("ended-at")
-    if elapsed_end is None and state in {
-        "AWAITING_OWNER_RESULT_TEST",
-        "AWAITING_OWNER_APPROVAL",
-        "BLOCKED",
-    }:
+    if elapsed_end is None and (
+        state
+        in {
+            "AWAITING_OWNER_RESULT_TEST",
+            "AWAITING_OWNER_APPROVAL",
+            "BLOCKED",
+        }
+        or run.get("next-action") == "ANSWER_DECISIVE_QUESTIONS"
+    ):
         elapsed_end = run.get("updated-at")
     planner = run.get("planner") or {}
     planner_engine = (
@@ -429,6 +433,24 @@ def decisions_from_runs(runs: list[RunVM], *, now: datetime | None = None) -> li
                     project_name=run.project_name,
                     title="Förståelsekontrakt väntar på ditt beslut",
                     why="KIM OS behöver ditt godkännande innan något byggs.",
+                    waiting_since=run.updated_at,
+                    waiting_text=format_age(run.updated_at, now=now),
+                )
+            )
+        elif (
+            run.kind == "BOOTSTRAP"
+            and run.next_action == "ANSWER_DECISIVE_QUESTIONS"
+        ):
+            items.append(
+                DecisionVM(
+                    run_id=run.run_id,
+                    kind="CONTRACT_APPROVAL",
+                    project_name=run.project_name,
+                    title="Kontraktet har frågor som kräver dina svar",
+                    why=(
+                        "Analysen är klar men avgörande frågor är öppna. "
+                        "Besvara dem via BEGÄR ÄNDRING i kontraktet."
+                    ),
                     waiting_since=run.updated_at,
                     waiting_text=format_age(run.updated_at, now=now),
                 )
@@ -719,9 +741,14 @@ def snapshot_vm(runs: list[RunVM], *, now: datetime | None = None) -> SnapshotVM
     working = [
         run
         for run in runs
-        if (run.kind == "EXECUTION" and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING"})
-        or (run.kind == "BOOTSTRAP" and run.state in {"UNDERSTANDING", "RUNNING", "VERIFYING"})
-        or run.runner_active
+        if (
+            (run.kind == "EXECUTION" and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING"})
+            or (run.kind == "BOOTSTRAP" and run.state in {"UNDERSTANDING", "RUNNING", "VERIFYING"})
+            or run.runner_active
+        )
+        # Understanding that finished with open decisive questions is waiting
+        # for the owner, not working.
+        and run.next_action != "ANSWER_DECISIVE_QUESTIONS"
     ]
     if working:
         status = "WORKING"

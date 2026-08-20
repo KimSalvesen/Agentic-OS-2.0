@@ -179,6 +179,46 @@ class WindowAndNavigationTests(GuiTestBase):
         self.assertTrue(all(e.status in {"UNKNOWN", "UNAVAILABLE"} for e in engines))
 
 
+class TrayBehaviorTests(GuiTestBase):
+    class _FakeTray:
+        def __init__(self):
+            self.messages = []
+            self.hidden = False
+
+        def showMessage(self, *args, **kwargs):  # noqa: N802 (Qt naming)
+            self.messages.append(args)
+
+        def hide(self):
+            self.hidden = True
+
+        def setToolTip(self, *_args):  # noqa: N802 (Qt naming)
+            pass
+
+    def test_close_while_working_minimizes_to_tray(self):
+        window = self.make_window(self.make_services())
+        window.tray = self._FakeTray()
+        window._system_is_working = lambda: True  # instance stub, never class patch
+        closed = window.close()
+        self.pump(0.1)
+        self.assertFalse(closed, "close was accepted while system was working")
+        self.assertFalse(window.isVisible())
+        self.assertTrue(window.tray.messages, "no tray notification was shown")
+
+        # Avsluta from the tray menu closes for real even while working.
+        window._quit_for_real()
+        self.pump(0.2)
+        self.assertTrue(window.tray.hidden)
+
+    def test_close_when_idle_closes_normally(self):
+        window = self.make_window(self.make_services())
+        window.tray = self._FakeTray()
+        self.assertFalse(window._system_is_working())
+        closed = window.close()
+        self.pump(0.1)
+        self.assertTrue(closed)
+        self.assertTrue(window.tray.hidden)
+
+
 class GuiEndToEndTests(GuiTestBase):
     def test_full_flow_new_project_to_accepted_result(self):
         services = self.make_services()

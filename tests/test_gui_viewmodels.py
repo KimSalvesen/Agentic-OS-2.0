@@ -224,6 +224,41 @@ class DecisionAndSnapshotTests(unittest.TestCase):
         self.assertEqual({"CONTRACT_APPROVAL", "RESULT_TEST", "BLOCKED_RUN"}, kinds)
         self.assertEqual(3, len(decisions))
 
+    def test_decisive_questions_surface_as_owner_decision_not_work(self):
+        """UNDERSTANDING that finished with open decisive questions waits on
+
+        the owner: it must appear in the inbox and never show as ARBETAR."""
+
+        run = vm.run_vm(
+            bootstrap_run(
+                **{
+                    "current-state": "UNDERSTANDING",
+                    "next-action": "ANSWER_DECISIVE_QUESTIONS",
+                }
+            )
+        )
+        decisions = vm.decisions_from_runs([run], now=NOW)
+        self.assertEqual(1, len(decisions))
+        self.assertEqual("CONTRACT_APPROVAL", decisions[0].kind)
+        self.assertIn("frågor", decisions[0].title)
+        snapshot = vm.snapshot_vm([run], now=NOW)
+        self.assertEqual("WAITING_FOR_OWNER", snapshot.system_status)
+        # The elapsed clock freezes while the owner is the blocker.
+        self.assertEqual(
+            "01:00:00",
+            vm.run_vm(
+                bootstrap_run(
+                    **{
+                        "current-state": "UNDERSTANDING",
+                        "next-action": "ANSWER_DECISIVE_QUESTIONS",
+                        "started-at": "2026-08-19T10:00:00.000Z",
+                        "updated-at": "2026-08-19T11:00:00.000Z",
+                    }
+                ),
+                now=NOW,
+            ).elapsed,
+        )
+
     def test_system_status_precedence_working_over_waiting(self):
         working = vm.snapshot_vm(
             [vm.run_vm(execution_run()), vm.run_vm(bootstrap_run())]
