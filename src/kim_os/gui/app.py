@@ -110,8 +110,14 @@ class MainWindow(QMainWindow):
         self.view_title = QLabel("Översikt")
         self.view_title.setObjectName("ViewTitle")
         self.system_chip = StatusChip("", "idle", self.palette_map)
+        from PySide6.QtWidgets import QPushButton
+
+        self.assistant_button = QPushButton("FRÅGA GROK")
+        self.assistant_button.setObjectName("Ghost")
+        self.assistant_button.clicked.connect(self._open_assistant)
         top_box.addWidget(self.view_title)
         top_box.addStretch(1)
+        top_box.addWidget(self.assistant_button)
         top_box.addWidget(self.system_chip)
         main_box.addWidget(top)
 
@@ -327,6 +333,41 @@ class MainWindow(QMainWindow):
         self.current_engines = engines
         if self.current_snapshot:
             self._distribute(self.current_snapshot)
+
+    # -------------------------------------------------------------- assistant
+
+    def assistant_context(self) -> tuple[str | None, str]:
+        """What the owner is looking at right now: (run_id | None, label)."""
+
+        current = self.stack.currentWidget()
+        for view, label in (
+            (self.view_run_detail, "körning"),
+            (self.view_result_detail, "resultat"),
+            (self.view_contract, "kontrakt"),
+        ):
+            if current is view and getattr(view, "run_id", None):
+                run_id = view.run_id
+                try:
+                    raw = self.services.run_store.get(run_id)
+                    from .viewmodels import project_name_of
+
+                    return run_id, f"{project_name_of(raw)} ({label})"
+                except Exception:
+                    return run_id, label
+        if (
+            self.current_snapshot is not None
+            and self.current_snapshot.current_execution is not None
+        ):
+            run = self.current_snapshot.current_execution
+            return run.run_id, f"{run.project_name} (pågående körning)"
+        return None, "hela systemet"
+
+    def _open_assistant(self) -> None:
+        if not hasattr(self, "_assistant"):
+            from .views.assistant import AssistantDialog
+
+            self._assistant = AssistantDialog(self)
+        self._assistant.open_for_context()
 
     # ------------------------------------------------------------------ misc
 

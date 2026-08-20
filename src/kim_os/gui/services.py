@@ -369,6 +369,144 @@ class CommandCenter:
             pass  # advisory bookkeeping must never block the answer
         return {"engine-id": engine_id, **result.normalized}
 
+    BOT_SCHEMA: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["answer"],
+        "properties": {"answer": {"type": "string"}},
+    }
+
+    def ask_bot(
+        self,
+        run_id: str | None,
+        conversation: list[dict[str, str]],
+        message: str,
+    ) -> dict[str, Any]:
+        """The Command Center assistant: context-aware, advisory only.
+
+        Reads canonical state for the focused run (or the whole snapshot),
+        answers in Swedish, and holds no authority whatsoever."""
+
+        text = (message or "").strip()
+        if not text:
+            raise ValueError("Skriv en fråga till hjälpen.")
+        from ..util import hash_json, hash_text, new_id, utc_now
+
+        context: dict[str, Any] = {}
+        if run_id:
+            raw = self.run_store.get(run_id)
+            wps = raw.get("work-packages", {}) or {}
+            context["focused-run"] = {
+                "run-id": run_id,
+                "project": raw.get("project-name") or vm.project_name_of(raw),
+                "skill": raw.get("skill-id"),
+                "state": raw.get("current-state"),
+                "next-action": raw.get("next-action"),
+                "verification": raw.get("verification-status"),
+                "blocker": raw.get("blocker"),
+                "work-packages": {
+                    key[-3:]: {
+                        "state": value.get("state"),
+                        "engine": value.get("assigned-engine"),
+                        "repairs": value.get("repair-loops"),
+                        "blocker-reason": (value.get("blocker") or {}).get(
+                            "blocker-reason"
+                        ),
+                    }
+                    for key, value in sorted(wps.items())
+                },
+                "parked-criteria": raw.get("parked-criteria", []),
+            }
+            try:
+                contract = self.run_store.get_contract(run_id)
+                payload = contract.get("payload", {})
+                context["contract"] = {
+                    "goal": payload.get("goal", ""),
+                    "open-questions": [
+                        item.get("question")
+                        for item in payload.get("decisive_questions", [])
+                        if isinstance(item, dict)
+                        and item.get("blocking")
+                        and item.get("status", "OPEN") == "OPEN"
+                    ],
+                }
+            except Exception:
+                pass
+            raw_events, _err = self._safe_events(run_id)
+            context["recent-events"] = [
+                {
+                    "at": event.get("timestamp"),
+                    "type": event.get("event-type"),
+                }
+                for event in raw_events[-8:]
+            ]
+        else:
+            snapshot = self.snapshot()
+            context["system"] = {
+                "status": snapshot.system_status,
+                "runs": [
+                    {
+                        "project": run.project_name,
+                        "kind": run.kind,
+                        "state": run.state,
+                        "progress": run.progress_text,
+                    }
+                    for run in snapshot.runs
+                    if not run.archived
+                ],
+                "pending-decisions": [
+                    {"project": item.project_name, "title": item.title}
+                    for item in snapshot.decisions
+                ],
+            }
+        engine_id, adapter = self._helper_adapter()
+        package = {
+            "context-package-id": new_id("ctx"),
+            "context-role": "UNDERSTANDING",
+            "purpose": "OWNER_ASSISTANT",
+            "kim-context": context,
+            "conversation": conversation[-6:],
+            "owner-message": text,
+        }
+        package["package-hash"] = hash_json(package)
+        result = adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=package,
+            output_schema=self.BOT_SCHEMA,
+            instruction=(
+                "Du är KIM OS-assistenten i Command Center och pratar med "
+                "projektägaren (ingen programmerare). kim-context innehåller "
+                "kanonisk KIM OS-state: körningar, arbetspaket, blockerare, "
+                "kontrakt och händelser. conversation är er dialog hittills. "
+                "Svara på svenska, kort och konkret, utan jargong. Förklara "
+                "statusar, blockeringar, rapporter och kontrakt; föreslå vid "
+                "behov vilken knapp i Command Center ägaren kan använda "
+                "(GODKÄNN OCH KÖR, BEGÄR ÄNDRING, ACCEPTERA RESULTAT, "
+                "ÅTERUPPTA, ARKIVERA …). Du har ingen som helst beslutsrätt "
+                "och kan inte utföra åtgärder — påstå aldrig att du gjort "
+                "något, och hitta aldrig på state som inte finns i kim-context."
+            ),
+        )
+        if not result.ok or not result.normalized:
+            failure = (result.failure or {}).get("failure-code", "ENGINE_FAILURE")
+            raise KimOSError(f"Assistenten kunde inte svara ({failure}).")
+        if run_id:
+            try:
+                self.run_store.save_invocation(
+                    run_id,
+                    {
+                        "invocation-id": result.invocation_id or new_id("inv"),
+                        "kind": "OWNER_ASSISTANT",
+                        "engine-id": engine_id,
+                        "created-at": utc_now(),
+                        "owner-message-hash": hash_text(text),
+                    },
+                )
+            except Exception:
+                pass
+        return {"engine-id": engine_id, **result.normalized}
+
     # ------------------------------------------- bootstrap owner flow
 
     def classify_workspace(self, workspace: str) -> str:

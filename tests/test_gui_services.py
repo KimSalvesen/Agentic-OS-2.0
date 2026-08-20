@@ -427,6 +427,54 @@ class QuestionHelperTests(ServicesTestBase):
                 services.question_helper(contract["run-id"], "Q-01: X?", "Förklara")
 
 
+class AssistantBotTests(ServicesTestBase):
+    def test_bot_gets_run_context_and_conversation(self):
+        services = self.make_services()
+        _, run_id, target = self.awaiting_result_run("bot-run")
+        holder = {"path": str(target)}
+        seen = {}
+
+        def answer(adapter, role, package):
+            seen.update(package)
+            return adapter._result(role, package, {"answer": "Körningen väntar på ditt test."})
+
+        fake = ScriptedEngine("grok", holder, behaviors={"UNDERSTANDING": answer})
+        with mock.patch.object(
+            CommandCenter, "_helper_adapter", lambda self: ("grok", fake)
+        ):
+            result = services.ask_bot(
+                run_id,
+                [{"owner": "Hej", "assistant": "Hej!"}],
+                "Vad väntar körningen på?",
+            )
+        self.assertIn("väntar", result["answer"])
+        focused = seen["kim-context"]["focused-run"]
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", focused["state"])
+        self.assertTrue(seen["conversation"])
+        self.assertEqual("OWNER_ASSISTANT", seen["purpose"])
+        invocations = list((services.paths.run(run_id) / "invocations").glob("*.json"))
+        self.assertTrue(invocations)
+
+    def test_bot_without_run_gets_system_context(self):
+        services = self.make_services()
+        self.awaiting_result_run("bot-system")
+        holder = {"path": str(self.base)}
+        seen = {}
+
+        def answer(adapter, role, package):
+            seen.update(package)
+            return adapter._result(role, package, {"answer": "Ett resultat väntar på test."})
+
+        fake = ScriptedEngine("grok", holder, behaviors={"UNDERSTANDING": answer})
+        with mock.patch.object(
+            CommandCenter, "_helper_adapter", lambda self: ("grok", fake)
+        ):
+            services.ask_bot(None, [], "Vad händer i systemet?")
+        system = seen["kim-context"]["system"]
+        self.assertTrue(system["runs"])
+        self.assertTrue(system["pending-decisions"])
+
+
 class DefaultsTests(ServicesTestBase):
     def test_first_start_enables_autonomous_default_once(self):
         services = self.make_services()
