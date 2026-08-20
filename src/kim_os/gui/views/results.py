@@ -81,6 +81,89 @@ class ResultsView(QWidget):
         self.cards_box.addStretch(1)
 
 
+class ReportDialog(QDialog):
+    """Körningsrapporten som läsbar svensk vy; råfilen bakom en knapp."""
+
+    def __init__(self, parent: QWidget, detail: RunDetail, app) -> None:
+        super().__init__(parent)
+        run = detail.run
+        result = detail.result
+        self.setWindowTitle(f"Rapport — {run.project_name}")
+        self.setMinimumSize(760, 560)
+        from PySide6.QtWidgets import QDialogButtonBox, QScrollArea, QVBoxLayout
+
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        box = vbox(inner, margin=12, spacing=8)
+
+        title = QLabel(f"KÖRNINGSRAPPORT — {run.project_name}")
+        title.setObjectName("H2")
+        box.addWidget(title)
+        if result is not None:
+            box.addWidget(KeyValueRow("Verifiering", result.verification))
+            box.addWidget(
+                KeyValueRow("Arbetspaket", f"{result.wp_verified} / {result.wp_total} verifierade")
+            )
+            box.addWidget(
+                KeyValueRow("Tester", f"{result.tests_passed} PASS ({result.tests_total} körningar)")
+            )
+            box.addWidget(KeyValueRow("Reparationsloopar", str(result.repair_loops)))
+            box.addWidget(
+                KeyValueRow("Oberoende granskning", ", ".join(result.reviews_by) or "—")
+            )
+        wp_title = QLabel("ARBETSPAKET")
+        wp_title.setObjectName("Dim")
+        box.addWidget(wp_title)
+        for wp in run.work_packages:
+            if wp.state == "CANCELLED":
+                continue
+            goal = wp.goal[:160] + ("…" if len(wp.goal) > 160 else "")
+            line = QLabel(f"{wp.symbol}  {wp.number}  {wp.state_label}"
+                          + (f" ({wp.engine_name})" if wp.engine else "")
+                          + (f" — {goal}" if goal else ""))
+            line.setWordWrap(True)
+            selectable(line)
+            box.addWidget(line)
+        if detail.receipt and detail.receipt.criteria:
+            crit_title = QLabel("ACCEPTANSKRITERIER")
+            crit_title.setObjectName("Dim")
+            box.addWidget(crit_title)
+            for item in detail.receipt.criteria:
+                cid = item.get("criterion_id", item.get("criterion-id", "?"))
+                line = QLabel(f"•  {cid}: {item.get('result', '')}")
+                line.setWordWrap(True)
+                selectable(line)
+                box.addWidget(line)
+        if result is not None and result.known_limitations:
+            box.addWidget(
+                KeyValueRow("Kända begränsningar", "; ".join(result.known_limitations))
+            )
+        box.addStretch(1)
+        outer.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("Stäng")
+        raw_button = buttons.addButton(
+            "ÖPPNA RÅFILEN (JSON)", QDialogButtonBox.ButtonRole.ActionRole
+        )
+        report_path = run.report_path
+
+        def open_raw() -> None:
+            try:
+                app.services.open_file(str(report_path))
+            except Exception as exc:
+                app.show_error("Råfilen kunde inte öppnas", str(exc))
+
+        raw_button.clicked.connect(open_raw)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        buttons.button(QDialogButtonBox.StandardButton.Close).clicked.connect(self.accept)
+        outer.addWidget(buttons)
+
+
 class ResultDetailView(QWidget):
     def __init__(self, app) -> None:
         super().__init__()
@@ -335,10 +418,7 @@ class ResultDetailView(QWidget):
         if not self._detail or not self._detail.run.report_path:
             self.app.show_error("Ingen rapport", "Körningen har ingen rapportfil ännu.")
             return
-        try:
-            self.app.services.open_file(self._detail.run.report_path)
-        except Exception as exc:
-            self.app.show_error("Rapporten kunde inte öppnas", str(exc))
+        ReportDialog(self, self._detail, self.app).exec()
 
     def _show_run(self) -> None:
         if self.run_id:

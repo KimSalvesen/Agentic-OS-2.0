@@ -189,6 +189,30 @@ class _StatusWriter:
         self.write(phase, force=False, **({"detail": detail} if detail else {}))
 
 
+TRANSIENT_BLOCKER_REASONS = {"REVIEW_INVOCATION_FAILED", "ENGINE_INVOCATION_FAILED"}
+
+
+def _blocked_only_on_transient_failures(run: dict[str, Any]) -> bool:
+    """True when every blocked work package carries a RETRYABLE engine failure."""
+
+    blocked = [
+        state
+        for state in run.get("work-packages", {}).values()
+        if state.get("state") == "BLOCKED"
+    ]
+    if not blocked:
+        return False
+    for state in blocked:
+        blocker = state.get("blocker") or {}
+        failure = (blocker.get("detail") or {}).get("failure") or {}
+        if (
+            blocker.get("blocker-reason") not in TRANSIENT_BLOCKER_REASONS
+            or failure.get("retryability") != "RETRYABLE"
+        ):
+            return False
+    return True
+
+
 def build_adapters(paths: RuntimePaths, repo_root: Path, log: TextIO) -> dict[str, Any]:
     adapters: dict[str, Any] = {}
     for engine_id, factory in (
@@ -281,6 +305,24 @@ def _run_locked(
     else:
         status.write("ERROR", error=f"UNEXPECTED_RESUME_TYPE:{resume_type}")
         return EXIT_NOT_EXECUTABLE
+
+    # Self-heal: a run blocked solely on transient RETRYABLE engine failures
+    # (CLI crash, rate limit) recovers deterministically — retry once instead
+    # of demanding an owner decision for a hiccup.
+    if (
+        outcome["run"]["current-state"] == "BLOCKED"
+        and _blocked_only_on_transient_failures(outcome["run"])
+    ):
+        print(
+            f"{utc_now()} transient engine failure(s) — one automatic retry",
+            file=log,
+            flush=True,
+        )
+        status.write("RETRYING_TRANSIENT")
+        retried = execution.resume(run_id)
+        if retried["resume-type"] == "EXECUTE":
+            status.write("EXECUTING")
+            outcome = execution.execute(run_id, resumed=True)
     final = outcome["run"]
     print(
         f"{utc_now()} final state: {final['current-state']} next: {final['next-action']}",

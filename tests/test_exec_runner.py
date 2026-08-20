@@ -193,6 +193,85 @@ class RunnerDispatchTests(ExecutionRuntimeTestBase):
         self.assertIsNone(recovered[wp_id]["blocker"])
         self.assertTrue(any("transient" in note for note in notes))
 
+    def test_runner_self_heals_transient_review_failure(self):
+        """A run blocked solely on a RETRYABLE engine hiccup retries once
+
+        automatically instead of demanding an owner decision."""
+
+        from kim_os.engines.base import EngineResult
+        from kim_os.util import new_id, utc_now
+
+        runtime, run_id, target = self._approved_execution_run("self-heal")
+        paths = self._paths()
+        holder = {"path": str(target)}
+        attempts = {"count": 0}
+
+        def flaky_review(adapter, role, package):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return EngineResult(
+                    False,
+                    role,
+                    new_id("inv"),
+                    package["context-package-id"],
+                    None,
+                    "",
+                    "Grok CLI returned a non-zero exit code",
+                    1,
+                    {
+                        "failure-code": "ENGINE_NONZERO_EXIT",
+                        "failure-class": "ENGINE",
+                        "retryability": "RETRYABLE",
+                    },
+                    {
+                        "adapter-id": adapter.adapter_id,
+                        "engine-family": adapter.engine_id,
+                        "started-at": utc_now(),
+                    },
+                )
+            return adapter._result(role, package, {"result": "PASS", "findings": []})
+
+        adapters = {
+            engine: ScriptedEngine(
+                engine,
+                holder,
+                behaviors=(
+                    {"VERIFICATION": flaky_review, "REVIEW": flaky_review}
+                    if engine == "grok"
+                    else None
+                ),
+            )
+            for engine in ("claude", "codex", "grok")
+        }
+        log = io.StringIO()
+        with mock.patch.object(exec_runner, "build_adapters", return_value=adapters):
+            exit_code = exec_runner.run_detached(run_id, paths, self.repo, log)
+        self.assertEqual(exec_runner.EXIT_OK, exit_code)
+        final = runtime.run_store.get(run_id)
+        self.assertEqual("AWAITING_OWNER_RESULT_TEST", final["current-state"])
+        self.assertGreaterEqual(attempts["count"], 2)
+        self.assertIn("one automatic retry", log.getvalue())
+
+    def test_blocked_only_on_transient_detection(self):
+        run = {
+            "work-packages": {
+                "wp-1": {
+                    "state": "BLOCKED",
+                    "blocker": {
+                        "blocker-reason": "REVIEW_INVOCATION_FAILED",
+                        "detail": {"failure": {"retryability": "RETRYABLE"}},
+                    },
+                }
+            }
+        }
+        self.assertTrue(exec_runner._blocked_only_on_transient_failures(run))
+        run["work-packages"]["wp-2"] = {
+            "state": "BLOCKED",
+            "blocker": {"blocker-reason": "SCOPE_VIOLATION", "detail": {}},
+        }
+        self.assertFalse(exec_runner._blocked_only_on_transient_failures(run))
+        self.assertFalse(exec_runner._blocked_only_on_transient_failures({"work-packages": {}}))
+
     def test_runner_no_op_when_run_awaits_owner(self):
         runtime, run_id, target = self._approved_execution_run("runner-idem")
         paths = self._paths()

@@ -75,10 +75,26 @@ ren observability) samt `config/gui.json` (tema, ofarliga preferenser).
   körningar är avslutade; state root och KIM OS-repot kan aldrig väljas.
   Ingen hård radering finns i Command Center.
 
+## Frågehjälpen (rådgivande AI)
+
+När ett kontrakt har avgörande frågor visar BEGÄR ÄNDRING-dialogen frågorna,
+förifyller en svarsmall per fråga, och erbjuder **FRÅGA GROK**: en rådgivande
+hjälp (Grok, ärlig fallback till Claude) som förklarar frågan på svenska och
+föreslår ett svarsutkast. Hjälpen har ingen beslutsrätt — utkastet hamnar i
+ägarens redigerbara svarsfält, och varje konsultation bokförs i körningens
+invocations som `OWNER_QUESTION_HELPER`.
+
 ## Stängning, krasch, omstart
 
-- Stängs GUI:t fortsätter en autonom körning i `kim_os.exec_runner`
-  (detached process). Ingen "Run cancelled".
+- Stängs fönstret medan KIM OS arbetar minimeras det till systemfältet
+  (klicka ikonen för att öppna; Avsluta i högerklicksmenyn). En autonom
+  körning fortsätter alltid i `kim_os.exec_runner` (detached process).
+- Alla underprocesser körs fönsterlöst — inga svarta konsolfönster; ett
+  vakttest i sviten låser regeln.
+- Runnern självläker övergående motorfel: blockeras en körning enbart av
+  RETRYABLE-fel (CLI-krasch, rate limit) görs ett automatiskt omförsök.
+- Oväntade GUI-fel loggas i `logs/gui-errors.log` och visas i en dialog —
+  inget kan försvinna tyst i den fönsterlösa processen.
 - Vid omstart rekonstrueras allt ur kanoniska stores; att GUI:t pollar
   genererar aldrig authority-events.
 - Runnern vägrar dubbelstart per run (pid + färsk heartbeat).
