@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 from .. import texts
 from ..services import RunDetail
 from ..viewmodels import ResultVM, SnapshotVM, format_datetime
-from ..widgets import Card, Disclosure, KeyValueRow, StatusChip, hbox, vbox
+from ..widgets import Card, Disclosure, KeyValueRow, StatusChip, hbox, selectable, vbox
 from .contract import ChangeDialog
 
 
@@ -138,11 +138,13 @@ class ResultDetailView(QWidget):
         self.parked_card.box.addWidget(parked_title)
         self.parked_body = QLabel("")
         self.parked_body.setWordWrap(True)
+        selectable(self.parked_body)
         self.parked_card.box.addWidget(self.parked_body)
         box.addWidget(self.parked_card)
 
         self.limitations = QLabel("")
         self.limitations.setWordWrap(True)
+        selectable(self.limitations)
         self.limitations.setObjectName("Dim")
         box.addWidget(self.limitations)
 

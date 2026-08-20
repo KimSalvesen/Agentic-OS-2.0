@@ -584,6 +584,48 @@ def contract_vm(contract: dict[str, Any], run: dict[str, Any]) -> ContractVM:
     )
 
 
+def contract_clipboard_text(contract: ContractVM) -> str:
+    """Whole contract as plain Swedish-labelled text for the clipboard."""
+
+    def block(title: str, values: tuple) -> list[str]:
+        lines = [title]
+        if not values:
+            lines.append("  (inga)")
+        for value in values:
+            if isinstance(value, dict):
+                lines.append(
+                    "  - "
+                    + "; ".join(
+                        f"{key}: {item}"
+                        for key, item in value.items()
+                        if item not in (None, "")
+                    )
+                )
+            else:
+                lines.append(f"  - {value}")
+        lines.append("")
+        return lines
+
+    parts: list[str] = [
+        f"FÖRSTÅELSEKONTRAKT — {contract.project_name}",
+        f"Revision: {contract.revision}  ({contract.revision_id})",
+        f"Contract hash: {contract.contract_hash}",
+        "",
+        "JAG FÖRSTÅR ATT DU VILL",
+        f"  {contract.goal}",
+        "",
+    ]
+    parts += block("DETTA SKA BYGGAS", contract.scope)
+    parts += block("DETTA SKA INTE GÖRAS", contract.out_of_scope)
+    parts += block("TEKNISKA STANDARDVAL", contract.defaults)
+    parts += block("RESULTATET ÄR GODKÄNT NÄR", contract.acceptance_criteria)
+    parts += block("RISKER / BEGRÄNSNINGAR", contract.risks)
+    parts += block("FRÅGOR SOM KRÄVER DITT BESLUT", contract.blocking_questions)
+    parts += block("FRAMTIDA SYSTEMGATES", contract.future_gates)
+    parts += ["PROJEKTROT", f"  {contract.workspace_root}"]
+    return "\n".join(parts)
+
+
 @dataclass(frozen=True)
 class ReceiptVM:
     receipt_id: str

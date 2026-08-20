@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import texts
-from ..viewmodels import ContractVM
-from ..widgets import Card, Disclosure, KeyValueRow, StatusChip, hbox, vbox
+from ..viewmodels import ContractVM, contract_clipboard_text
+from ..widgets import Card, Disclosure, KeyValueRow, StatusChip, hbox, selectable, vbox
 
 
 class ChangeDialog(QDialog):
@@ -86,6 +86,7 @@ class ContractView(QWidget):
         self.questions_card.box.addWidget(self.questions_title)
         self.questions_body = QLabel("")
         self.questions_body.setWordWrap(True)
+        selectable(self.questions_body)
         self.questions_card.box.addWidget(self.questions_body)
         box.addWidget(self.questions_card)
 
@@ -111,10 +112,13 @@ class ContractView(QWidget):
         self.reject.setObjectName("Danger")
         self.cancel = QPushButton("AVBRYT")
         self.cancel.setObjectName("Ghost")
+        self.copy_contract = QPushButton("KOPIERA KONTRAKTET")
+        self.copy_contract.setObjectName("Ghost")
         actions.addWidget(self.approve)
         actions.addWidget(self.change)
         actions.addWidget(self.reject)
         actions.addWidget(self.cancel)
+        actions.addWidget(self.copy_contract)
         actions.addStretch(1)
         box.addLayout(actions)
 
@@ -127,6 +131,7 @@ class ContractView(QWidget):
         self.change.clicked.connect(self._request_change)
         self.reject.clicked.connect(self._reject)
         self.cancel.clicked.connect(self._cancel)
+        self.copy_contract.clicked.connect(self._copy_contract)
 
     # ------------------------------------------------------------- rendering
 
@@ -166,6 +171,7 @@ class ContractView(QWidget):
                 text = str(value)
             label = QLabel("•  " + text)
             label.setWordWrap(True)
+            selectable(label)
             card.box.addWidget(label)
         self.sections_box.addWidget(card)
 
@@ -269,6 +275,15 @@ class ContractView(QWidget):
             )
             self.app.refresh_now()
             self.app.navigate("runs")
+
+    def _copy_contract(self) -> None:
+        contract = getattr(self, "contract", None)
+        if contract is None:
+            return
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(contract_clipboard_text(contract))
+        self.app.toast("Kontraktet kopierades till urklipp.")
 
     def _request_change(self) -> None:
         if not self.run_id or self._busy:

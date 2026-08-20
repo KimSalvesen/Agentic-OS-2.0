@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QWidget
 
 from .. import texts
 from ..viewmodels import SnapshotVM
-from ..widgets import AgentPanel, Card, StatCard, StatusChip, hbox, vbox
+from ..widgets import AgentPanel, Card, StatCard, StatusChip, hbox, selectable, vbox
 
 
 class OverviewView(QWidget):
@@ -59,6 +59,7 @@ class OverviewView(QWidget):
         self.current_elapsed.setObjectName("Dim")
         self.current_last_event = QLabel("")
         self.current_last_event.setWordWrap(True)
+        selectable(self.current_last_event)
         self.current_card.box.addWidget(self.current_progress)
         self.current_card.box.addWidget(self.current_elapsed)
         self.current_card.box.addWidget(self.current_last_event)

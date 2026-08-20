@@ -25,6 +25,7 @@ from ..widgets import (
     Timeline,
     WorkPackageList,
     hbox,
+    selectable,
     vbox,
 )
 
@@ -165,6 +166,7 @@ class RunDetailView(QWidget):
         self.summary = QLabel("")
         self.summary.setObjectName("Dim")
         self.summary.setWordWrap(True)
+        selectable(self.summary)
         box.addWidget(self.summary)
 
         self.blocked_card = QWidget()
@@ -176,10 +178,13 @@ class RunDetailView(QWidget):
         self._blocked_inner.box.addWidget(self.blocked_title)
         self.blocked_what = QLabel("")
         self.blocked_what.setWordWrap(True)
+        selectable(self.blocked_what)
         self.blocked_tried = QLabel("")
         self.blocked_tried.setWordWrap(True)
+        selectable(self.blocked_tried)
         self.blocked_needed = QLabel("")
         self.blocked_needed.setWordWrap(True)
+        selectable(self.blocked_needed)
         for heading, label in (
             ("VAD HAR HÄNT?", self.blocked_what),
             ("VAD HAR SYSTEMET REDAN PROVAT?", self.blocked_tried),
@@ -201,6 +206,7 @@ class RunDetailView(QWidget):
         left_box.addWidget(self.wp_title)
         self.bootstrap_info = QLabel("")
         self.bootstrap_info.setWordWrap(True)
+        selectable(self.bootstrap_info)
         self.bootstrap_info.setVisible(False)
         left_box.addWidget(self.bootstrap_info)
         self.wp_list = WorkPackageList(self._open_wp)

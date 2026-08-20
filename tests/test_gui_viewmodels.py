@@ -296,6 +296,37 @@ class DecisionAndSnapshotTests(unittest.TestCase):
         self.assertEqual("", run.progress_text)
 
 
+class ContractClipboardTests(unittest.TestCase):
+    def test_clipboard_text_contains_all_sections(self):
+        contract = vm.ContractVM(
+            run_id="run-x",
+            project_name="Demo",
+            revision="r2",
+            revision_id="contract-run-x-r2",
+            contract_hash="abc123",
+            goal="Bygg en demonstrator.",
+            scope=("Del A",),
+            out_of_scope=("Ingen moln",),
+            defaults=({"default_id": "d1", "value": "SQLite"},),
+            acceptance_criteria=({"criterion_id": "AC-01", "rule": "Fungerar"},),
+            risks=("Risk 1",),
+            blocking_questions=({"question_id": "Q-01", "question": "Vilken tolerans?"},),
+            future_gates=(),
+            workspace_root=r"C:\proj\Demo",
+        )
+        text = vm.contract_clipboard_text(contract)
+        for expected in (
+            "FÖRSTÅELSEKONTRAKT — Demo",
+            "Bygg en demonstrator.",
+            "DETTA SKA BYGGAS",
+            "AC-01",
+            "Vilken tolerans?",
+            "PROJEKTROT",
+            r"C:\proj\Demo",
+        ):
+            self.assertIn(expected, text)
+
+
 class EngineAndEventTests(unittest.TestCase):
     def test_engine_vm_states(self):
         available = vm.engine_vm("codex", {"status": "AVAILABLE", "client-version": "1.2", "supported-roles": ["EXECUTION"]})

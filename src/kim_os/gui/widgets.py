@@ -224,6 +224,13 @@ def _qcolor(color: str):
     return QColor(color)
 
 
+def selectable(label: QLabel) -> QLabel:
+    """Owner-facing text must be selectable and copyable with the mouse."""
+
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    return label
+
+
 def vbox(widget: QWidget, margin: int = 0, spacing: int = 10) -> QVBoxLayout:
     layout = QVBoxLayout(widget)
     layout.setContentsMargins(margin, margin, margin, margin)
