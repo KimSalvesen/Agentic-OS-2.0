@@ -497,7 +497,11 @@ class CommandCenter:
                 "(GODKÄNN OCH KÖR, BEGÄR ÄNDRING, ACCEPTERA RESULTAT, "
                 "ÅTERUPPTA, ARKIVERA …). Du har ingen som helst beslutsrätt "
                 "och kan inte utföra åtgärder — påstå aldrig att du gjort "
-                "något, och hitta aldrig på state som inte finns i kim-context."
+                "något, och hitta aldrig på state som inte finns i kim-context. "
+                "CANCELLED arbetspaket är normalt ersatta av senare omplanerade "
+                "paket i samma körning; när verifieringen är PASS täcks deras "
+                "kriterier av de VERIFIED paketen — beskriv dem aldrig som "
+                "olevererade funktioner."
             ),
         )
         if not result.ok or not result.normalized:
