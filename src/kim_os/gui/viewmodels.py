@@ -776,6 +776,7 @@ class SnapshotVM:
     current_execution: RunVM | None
     active_project_count: int
     generated_at: Any = None
+    recent_events: tuple[EventVM, ...] = ()
 
 
 def snapshot_vm(runs: list[RunVM], *, now: datetime | None = None) -> SnapshotVM:

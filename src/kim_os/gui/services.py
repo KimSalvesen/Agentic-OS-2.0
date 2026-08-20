@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -104,18 +104,32 @@ class CommandCenter:
         for raw in self.run_store.list():
             runner_status = None
             runner_active = False
+            wp_records = None
             if raw.get("skill-id") == vm.EXECUTION_SKILL:
                 runner_status = read_runner_status(self.paths, raw["run-id"])
                 runner_active = is_runner_active(runner_status)
+                if raw.get("current-state") in {"PLANNED", "RUNNING", "VERIFYING"}:
+                    # Live runs carry their goals so the overview can say what
+                    # is being worked on right now.
+                    wp_records = {
+                        record["wp-id"]: record
+                        for record in self.wp_store.list(raw["run-id"])
+                    }
             runs.append(
                 vm.run_vm(
                     raw,
+                    wp_records=wp_records,
                     runner_status=runner_status,
                     runner_active=runner_active,
                     archived=self.is_archived(raw["run-id"]),
                 )
             )
-        return vm.snapshot_vm(runs)
+        snapshot = vm.snapshot_vm(runs)
+        if snapshot.current_execution is not None:
+            raw_events, _error = self._safe_events(snapshot.current_execution.run_id)
+            recent = tuple(vm.event_vm(event) for event in raw_events[-4:])
+            snapshot = replace(snapshot, recent_events=recent)
+        return snapshot
 
     def run_detail(self, run_id: str) -> RunDetail:
         raw = self.run_store.get(run_id)
@@ -260,6 +274,100 @@ class CommandCenter:
             with self._engine_lock:
                 self._probing = False
         return self.engine_vms()
+
+    # ------------------------------------------------------ question helper
+
+    QUESTION_HELPER_SCHEMA: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["explanation", "suggested_reply"],
+        "properties": {
+            "explanation": {"type": "string"},
+            "suggested_reply": {"type": "string"},
+        },
+    }
+
+    def _helper_adapter(self):
+        """Advisory helper engine: Grok first, honest fallback to Claude."""
+
+        from ..engines.claude import ClaudeAdapter
+        from ..engines.grok import GrokAdapter
+
+        for engine_id, factory in (("grok", GrokAdapter), ("claude", ClaudeAdapter)):
+            try:
+                adapter = factory(self.paths, self.repo_root, timeout_seconds=300)
+                if adapter.detect().status == "AVAILABLE":
+                    return engine_id, adapter
+            except Exception:
+                continue
+        raise KimOSError("Ingen motor är tillgänglig för frågehjälpen just nu.")
+
+    def question_helper(
+        self, run_id: str, questions_text: str, owner_message: str
+    ) -> dict[str, Any]:
+        """Advisory only: explain a decisive question and draft an owner reply.
+
+        The helper holds no authority — its output lands in the owner's
+        editable answer box; nothing is sent or approved by the engine."""
+
+        message = (owner_message or "").strip()
+        if not message:
+            raise ValueError("Skriv vad du vill fråga hjälpen om.")
+        raw_run = self.run_store.get(run_id)
+        try:
+            contract = self.run_store.get_contract(run_id)
+            payload = contract.get("payload", {})
+        except Exception:
+            payload = {}
+        engine_id, adapter = self._helper_adapter()
+        from ..util import hash_json, hash_text, new_id, utc_now
+
+        package = {
+            "context-package-id": new_id("ctx"),
+            "context-role": "UNDERSTANDING",
+            "purpose": "OWNER_QUESTION_HELPER",
+            "run-id": run_id,
+            "intent-id": raw_run.get("intent-id"),
+            "project-name": raw_run.get("project-name")
+            or vm.project_name_of(raw_run),
+            "contract-goal": payload.get("goal", ""),
+            "contract-scope": list(payload.get("scope", []))[:12],
+            "decisive-questions": questions_text,
+            "owner-message": message,
+        }
+        package["package-hash"] = hash_json(package)
+        result = adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=package,
+            output_schema=self.QUESTION_HELPER_SCHEMA,
+            instruction=(
+                "Du är en rådgivande hjälp åt projektägaren i KIM OS. Ägaren "
+                "har fått avgörande frågor i ett förståelsekontrakt (fältet "
+                "decisive-questions) och undrar det som står i owner-message. "
+                "Svara på svenska, enkelt och konkret, utan teknisk jargong. "
+                "explanation: förklara vad frågan faktiskt betyder och vad "
+                "alternativen innebär i praktiken för ägaren. suggested_reply: "
+                "ett kort, konkret utkast till ägarens svar (via BEGÄR "
+                "ÄNDRING), formulerat i jag-form åt ägaren. Du har ingen "
+                "beslutsrätt; ägaren väljer själv."
+            ),
+        )
+        if not result.ok or not result.normalized:
+            failure = (result.failure or {}).get("failure-code", "ENGINE_FAILURE")
+            raise KimOSError(f"Frågehjälpen kunde inte svara ({failure}).")
+        record = {
+            "invocation-id": result.invocation_id or new_id("inv"),
+            "kind": "OWNER_QUESTION_HELPER",
+            "engine-id": engine_id,
+            "created-at": utc_now(),
+            "owner-message-hash": hash_text(message),
+        }
+        try:
+            self.run_store.save_invocation(run_id, record)
+        except Exception:
+            pass  # advisory bookkeeping must never block the answer
+        return {"engine-id": engine_id, **result.normalized}
 
     # ------------------------------------------- bootstrap owner flow
 

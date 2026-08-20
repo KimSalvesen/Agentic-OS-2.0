@@ -53,16 +53,30 @@ class OverviewView(QWidget):
         current_head.addStretch(1)
         current_head.addWidget(self.current_state)
         self.current_card.box.addLayout(current_head)
+        from PySide6.QtWidgets import QProgressBar
+
+        self.current_bar = QProgressBar()
+        self.current_bar.setTextVisible(False)
+        self.current_bar.setFixedHeight(10)
+        self.current_bar.setVisible(False)
+        self.current_card.box.addWidget(self.current_bar)
         self.current_progress = QLabel("")
         self.current_progress.setObjectName("Dim")
+        self.current_wp = QLabel("")
+        self.current_wp.setWordWrap(True)
+        selectable(self.current_wp)
         self.current_elapsed = QLabel("")
         self.current_elapsed.setObjectName("Dim")
-        self.current_last_event = QLabel("")
-        self.current_last_event.setWordWrap(True)
-        selectable(self.current_last_event)
+        self.current_events_title = QLabel("SENASTE HÄNDELSER")
+        self.current_events_title.setObjectName("Dim")
+        self.current_events = QLabel("")
+        self.current_events.setWordWrap(True)
+        selectable(self.current_events)
         self.current_card.box.addWidget(self.current_progress)
+        self.current_card.box.addWidget(self.current_wp)
         self.current_card.box.addWidget(self.current_elapsed)
-        self.current_card.box.addWidget(self.current_last_event)
+        self.current_card.box.addWidget(self.current_events_title)
+        self.current_card.box.addWidget(self.current_events)
         self.current_card.clicked.connect(self._open_current)
         self._current_run_id: str | None = None
 
@@ -91,15 +105,24 @@ class OverviewView(QWidget):
             self._current_run_id = None
             self.current_title.setText("Ingen autonom körning pågår")
             self.current_state.set_status("VILANDE", "idle")
+            self.current_bar.setVisible(False)
             self.current_progress.setText("")
+            self.current_wp.setText("")
             self.current_elapsed.setText("")
-            self.current_last_event.setText(
+            self.current_events_title.setVisible(False)
+            self.current_events.setText(
                 "Starta ett nytt projekt eller öppna ett väntande beslut."
             )
         else:
             self._current_run_id = current.run_id
             self.current_title.setText(current.project_name)
             self.current_state.set_status(current.state_label, current.tone)
+            if current.wp_total_active:
+                self.current_bar.setVisible(True)
+                self.current_bar.setMaximum(current.wp_total_active)
+                self.current_bar.setValue(current.wp_verified)
+            else:
+                self.current_bar.setVisible(False)
             progress = current.progress_text
             phase_label = texts.RUNNER_PHASE_LABELS.get(
                 str(current.runner_phase), ""
@@ -108,9 +131,32 @@ class OverviewView(QWidget):
             self.current_progress.setText(
                 "  ·  ".join(part for part in (progress, phase) if part)
             )
+            active_wp = next(
+                (
+                    wp
+                    for wp in current.work_packages
+                    if wp.state in {"RUNNING", "TESTING", "REPAIRING", "REVIEWING"}
+                ),
+                None,
+            )
+            if active_wp is not None:
+                goal = active_wp.goal[:140] + ("…" if len(active_wp.goal) > 140 else "")
+                self.current_wp.setText(
+                    f"● {active_wp.number} — {active_wp.state_label.lower()}"
+                    + (f" ({active_wp.engine_name})" if active_wp.engine else "")
+                    + (f": {goal}" if goal else "")
+                )
+            else:
+                self.current_wp.setText("")
             self.current_elapsed.setText(f"Tid: {current.elapsed}")
-            self.current_last_event.setText(
-                f"Senaste händelse: {current.last_event_label}"
+            self.current_events_title.setVisible(bool(snapshot.recent_events))
+            self.current_events.setText(
+                "\n".join(
+                    f"{event.clock}  {event.label}"
+                    + (f" — {event.detail}" if event.detail else "")
+                    for event in snapshot.recent_events
+                )
+                or f"Senaste händelse: {current.last_event_label}"
             )
         working: dict[str, str] = {}
         if current is not None:

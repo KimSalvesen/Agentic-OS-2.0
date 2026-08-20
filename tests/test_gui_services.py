@@ -367,6 +367,66 @@ class ArchiveAndRemovalTests(ServicesTestBase):
             services.delete_project_folder(str(services.paths.root), self.actor)
 
 
+class QuestionHelperTests(ServicesTestBase):
+    def test_helper_returns_advice_and_records_invocation(self):
+        services = self.make_services()
+        target = self.base / "workspaces" / "helper"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        run_id = contract["run-id"]
+        holder = {"path": str(target)}
+
+        def advice(adapter, role, package):
+            assert package["purpose"] == "OWNER_QUESTION_HELPER"
+            assert "tolerans" in package["owner-message"]
+            return adapter._result(
+                role,
+                package,
+                {
+                    "explanation": "Frågan handlar om vilken avvikelse du accepterar.",
+                    "suggested_reply": "Svar på Q-01: acceptera ±0,1 mm.",
+                },
+            )
+
+        fake = ScriptedEngine("grok", holder, behaviors={"UNDERSTANDING": advice})
+        with mock.patch.object(
+            CommandCenter, "_helper_adapter", lambda self: ("grok", fake)
+        ):
+            result = services.question_helper(
+                run_id, "Q-01: Vilken tolerans gäller?", "Vad betyder frågan om tolerans?"
+            )
+        self.assertEqual("grok", result["engine-id"])
+        self.assertIn("avvikelse", result["explanation"])
+        self.assertIn("±0,1", result["suggested_reply"])
+        invocations = list((services.paths.run(run_id) / "invocations").glob("*.json"))
+        self.assertTrue(invocations, "helper invocation was not recorded")
+
+    def test_helper_requires_message_and_engine(self):
+        services = self.make_services()
+        target = self.base / "workspaces" / "helper-guards"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        with self.assertRaises(ValueError):
+            services.question_helper(contract["run-id"], "Q-01: X?", "   ")
+        with mock.patch.object(
+            CommandCenter,
+            "_helper_adapter",
+            lambda self: (_ for _ in ()).throw(Exception("ingen motor")),
+        ):
+            with self.assertRaises(Exception):
+                services.question_helper(contract["run-id"], "Q-01: X?", "Förklara")
+
+
 class DefaultsTests(ServicesTestBase):
     def test_first_start_enables_autonomous_default_once(self):
         services = self.make_services()

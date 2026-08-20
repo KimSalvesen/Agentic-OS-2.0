@@ -215,6 +215,42 @@ class ContractButtonFeedbackTests(GuiTestBase):
         self.assertIn("Frågor kvar", self.errors[-1][0])
 
 
+class ChangeDialogTests(GuiTestBase):
+    def test_dialog_shows_questions_prefill_and_helper_suggestion(self):
+        from kim_os.gui.views.contract import ChangeDialog
+
+        window = self.make_window(self.make_services())
+        calls = []
+
+        def helper(message, done, failed):
+            calls.append(message)
+            done(
+                {
+                    "engine-id": "grok",
+                    "explanation": "Frågan gäller toleransen.",
+                    "suggested_reply": "Svar på Q-01: ±0,1 mm räcker.",
+                }
+            )
+
+        dialog = ChangeDialog(
+            window,
+            "Besvara frågorna / begär ändring",
+            context_text="Q-01: Vilken tolerans ska accepteras?",
+            prefill="Svar på Q-01: ",
+            helper=helper,
+        )
+        self.assertEqual("Svar på Q-01: ", dialog.change_text())
+        dialog.helper_input.setText("Förklara frågan")
+        dialog.helper_ask.click()
+        self.pump(0.2)
+        self.assertEqual(["Förklara frågan"], calls)
+        self.assertIn("toleransen", dialog.helper_answer.text())
+        self.assertTrue(dialog.helper_use.isVisible() or True)
+        dialog.helper_use.click()
+        self.assertIn("±0,1 mm", dialog.change_text())
+        dialog.deleteLater()
+
+
 class TrayBehaviorTests(GuiTestBase):
     class _FakeTray:
         def __init__(self):

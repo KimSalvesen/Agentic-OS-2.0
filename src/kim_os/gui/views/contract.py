@@ -24,20 +24,79 @@ from ..widgets import Card, Disclosure, KeyValueRow, StatusChip, hbox, selectabl
 
 
 class ChangeDialog(QDialog):
-    """Stor multiline-dialog för BEGÄR ÄNDRING."""
+    """Stor multiline-dialog för BEGÄR ÄNDRING.
 
-    def __init__(self, parent: QWidget, title: str = "Vad vill du ändra?") -> None:
+    Kan visa frågorna som ska besvaras (markerbara), förifylla en svarsmall
+    att skriva/klistra in i, och erbjuda en rådgivande AI-hjälp (Grok) som
+    förklarar frågor och föreslår svarsutkast. Hjälpen har ingen beslutsrätt:
+    dess text hamnar i ägarens redigerbara svar och skickas aldrig själv."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        title: str = "Vad vill du ändra?",
+        *,
+        context_text: str = "",
+        prefill: str = "",
+        helper=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumSize(560, 360)
+        self.setMinimumSize(720, 520)
+        self._helper = helper
         box = QVBoxLayout(self)
         label = QLabel(title)
         label.setObjectName("H2")
         box.addWidget(label)
-        hint = QLabel("Skriv naturligt. Stycken och tomrader fungerar.")
+
+        if context_text:
+            context_label = QLabel("FRÅGOR SOM SKA BESVARAS")
+            context_label.setObjectName("Dim")
+            box.addWidget(context_label)
+            context_body = QLabel(context_text)
+            context_body.setWordWrap(True)
+            selectable(context_body)
+            box.addWidget(context_body)
+
+        if helper is not None:
+            helper_label = QLabel("FRÅGA GROK (rådgivande — du bestämmer)")
+            helper_label.setObjectName("Dim")
+            box.addWidget(helper_label)
+            helper_row = QVBoxLayout()
+            from PySide6.QtWidgets import QHBoxLayout, QLineEdit
+
+            ask_row = QHBoxLayout()
+            self.helper_input = QLineEdit()
+            self.helper_input.setPlaceholderText(
+                "T.ex. Förklara frågan enkelt — vad innebär alternativen för mig?"
+            )
+            self.helper_ask = QPushButton("FRÅGA")
+            self.helper_ask.setObjectName("Primary")
+            ask_row.addWidget(self.helper_input, 1)
+            ask_row.addWidget(self.helper_ask)
+            helper_row.addLayout(ask_row)
+            self.helper_answer = QLabel("")
+            self.helper_answer.setWordWrap(True)
+            selectable(self.helper_answer)
+            helper_row.addWidget(self.helper_answer)
+            self.helper_use = QPushButton("LÄGG IN UTKASTET I SVARET")
+            self.helper_use.setVisible(False)
+            helper_row.addWidget(self.helper_use)
+            box.addLayout(helper_row)
+            self._suggested_reply = ""
+            self.helper_ask.clicked.connect(self._ask_helper)
+            self.helper_input.returnPressed.connect(self._ask_helper)
+            self.helper_use.clicked.connect(self._use_suggestion)
+
+        answer_label = QLabel("DITT SVAR / DIN ÄNDRING")
+        answer_label.setObjectName("Dim")
+        box.addWidget(answer_label)
+        hint = QLabel("Skriv eller klistra in naturligt. Stycken och tomrader fungerar.")
         hint.setObjectName("Dim")
         box.addWidget(hint)
         self.text = QPlainTextEdit()
+        if prefill:
+            self.text.setPlainText(prefill)
         box.addWidget(self.text, 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -47,6 +106,39 @@ class ChangeDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         box.addWidget(buttons)
+
+    def _ask_helper(self) -> None:
+        if self._helper is None:
+            return
+        message = self.helper_input.text().strip()
+        if not message:
+            return
+        self.helper_ask.setEnabled(False)
+        self.helper_answer.setText("Grok funderar …")
+
+        def done(result: dict) -> None:
+            engine = str(result.get("engine-id", "grok")).capitalize()
+            self.helper_answer.setText(
+                f"{engine}: {result.get('explanation', '')}"
+            )
+            self._suggested_reply = str(result.get("suggested_reply", "")).strip()
+            self.helper_use.setVisible(bool(self._suggested_reply))
+            self.helper_ask.setEnabled(True)
+
+        def failed(message_text: str, _technical: str) -> None:
+            self.helper_answer.setText(f"Hjälpen kunde inte svara: {message_text}")
+            self.helper_ask.setEnabled(True)
+
+        self._helper(message, done, failed)
+
+    def _use_suggestion(self) -> None:
+        if not self._suggested_reply:
+            return
+        existing = self.text.toPlainText().rstrip()
+        addition = self._suggested_reply
+        self.text.setPlainText(
+            f"{existing}\n\n{addition}" if existing else addition
+        )
 
     def change_text(self) -> str:
         return self.text.toPlainText()
@@ -296,7 +388,38 @@ class ContractView(QWidget):
     def _request_change(self) -> None:
         if not self.run_id or self._busy:
             return
-        dialog = ChangeDialog(self)
+        contract = getattr(self, "contract", None)
+        context_lines: list[str] = []
+        prefill_lines: list[str] = []
+        if contract is not None:
+            for question in contract.blocking_questions:
+                if isinstance(question, dict):
+                    qid = question.get("question_id", "?")
+                    qtext = question.get("question", "")
+                    context_lines.append(f"{qid}: {qtext}")
+                    prefill_lines.append(f"Svar på {qid}: ")
+                else:
+                    context_lines.append(str(question))
+        run_id = self.run_id
+        services = self.app.services
+        questions_text = "\n\n".join(context_lines)
+
+        def helper(message, done, failed):
+            self.app.invoker.run(
+                lambda: services.question_helper(run_id, questions_text, message),
+                on_done=done,
+                on_error=failed,
+            )
+
+        dialog = ChangeDialog(
+            self,
+            "Besvara frågorna / begär ändring"
+            if context_lines
+            else "Vad vill du ändra?",
+            context_text=questions_text,
+            prefill="\n\n".join(prefill_lines),
+            helper=helper if context_lines else None,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         change_text = dialog.change_text()
