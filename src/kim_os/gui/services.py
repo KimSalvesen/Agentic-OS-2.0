@@ -369,6 +369,72 @@ class CommandCenter:
             pass  # advisory bookkeeping must never block the answer
         return {"engine-id": engine_id, **result.normalized}
 
+    def change_helper(
+        self, run_id: str, subject_text: str, owner_message: str
+    ) -> dict[str, Any]:
+        """Advisory only: draft an owner change request (BEGÄR ÄNDRING).
+
+        Same authority model as question_helper — the draft lands in the
+        owner's editable text box; nothing is sent or approved by the engine."""
+
+        message = (owner_message or "").strip()
+        if not message:
+            raise ValueError("Skriv vad du vill fråga hjälpen om.")
+        raw_run = self.run_store.get(run_id)
+        try:
+            contract = self.run_store.get_contract(run_id)
+            payload = contract.get("payload", {})
+        except Exception:
+            payload = {}
+        engine_id, adapter = self._helper_adapter()
+        from ..util import hash_json, hash_text, new_id, utc_now
+
+        package = {
+            "context-package-id": new_id("ctx"),
+            "context-role": "UNDERSTANDING",
+            "purpose": "OWNER_CHANGE_HELPER",
+            "run-id": run_id,
+            "intent-id": raw_run.get("intent-id"),
+            "project-name": raw_run.get("project-name")
+            or vm.project_name_of(raw_run),
+            "contract-goal": payload.get("goal", ""),
+            "contract-scope": list(payload.get("scope", []))[:12],
+            "change-context": subject_text,
+            "owner-message": message,
+        }
+        package["package-hash"] = hash_json(package)
+        result = adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=package,
+            output_schema=self.QUESTION_HELPER_SCHEMA,
+            instruction=(
+                "Du är en rådgivande hjälp åt projektägaren i KIM OS. Ägaren "
+                "vill begära en ändring (change-context beskriver var) och "
+                "undrar det som står i owner-message. Svara på svenska, "
+                "enkelt och konkret, utan teknisk jargong. explanation: "
+                "förklara kort vad ändringen innebär och vad ägaren bör "
+                "tänka på. suggested_reply: ett färdigt utkast till ägarens "
+                "ändringsbegäran (via BEGÄR ÄNDRING), formulerat i jag-form "
+                "åt ägaren och komplett nog att skickas som det är. Du har "
+                "ingen beslutsrätt; ägaren läser, ändrar och skickar själv."
+            ),
+        )
+        if not result.ok or not result.normalized:
+            failure = (result.failure or {}).get("failure-code", "ENGINE_FAILURE")
+            raise KimOSError(f"Ändringshjälpen kunde inte svara ({failure}).")
+        record = {
+            "invocation-id": result.invocation_id or new_id("inv"),
+            "kind": "OWNER_CHANGE_HELPER",
+            "engine-id": engine_id,
+            "created-at": utc_now(),
+            "owner-message-hash": hash_text(message),
+        }
+        try:
+            self.run_store.save_invocation(run_id, record)
+        except Exception:
+            pass  # advisory bookkeeping must never block the answer
+        return {"engine-id": engine_id, **result.normalized}
+
     BOT_SCHEMA: dict[str, Any] = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

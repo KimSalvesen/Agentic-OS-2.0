@@ -468,15 +468,28 @@ class ResultDetailView(QWidget):
     def _request_change(self) -> None:
         if not self.run_id or self._busy:
             return
-        dialog = ChangeDialog(self, "Vad vill du ändra i resultatet?")
+        run_id = self.run_id
+        services = self.app.services
+
+        def helper(message, done, failed):
+            self.app.invoker.run(
+                lambda: services.change_helper(
+                    run_id,
+                    "Ägaren har testat resultatet av körningen och överväger "
+                    "att begära en ändring av det.",
+                    message,
+                ),
+                on_done=done,
+                on_error=failed,
+            )
+
+        dialog = ChangeDialog(self, "Vad vill du ändra i resultatet?", helper=helper)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         change_text = dialog.change_text()
         if not change_text.strip():
             self.app.show_error("Ändringstext krävs", "Skriv vad du vill ändra.")
             return
-        run_id = self.run_id
-        services = self.app.services
         self._set_busy(True)
         self.app.invoker.run(
             lambda: services.request_result_change(

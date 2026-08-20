@@ -238,15 +238,31 @@ class ProjectDetailView(QWidget):
         from .contract import ChangeDialog
         from PySide6.QtWidgets import QDialog
 
-        dialog = ChangeDialog(self, "Vad vill du ändra i projektet?")
+        project = self._project
+        services = self.app.services
+        helper = None
+        latest = project.latest_run
+        if latest is not None:
+            helper_run_id = latest.run_id
+            subject = (
+                f"Ägaren vill begära en ändring i projektet {project.name} "
+                f"(senaste körning: {latest.state})."
+            )
+
+            def helper(message, done, failed):
+                self.app.invoker.run(
+                    lambda: services.change_helper(helper_run_id, subject, message),
+                    on_done=done,
+                    on_error=failed,
+                )
+
+        dialog = ChangeDialog(self, "Vad vill du ändra i projektet?", helper=helper)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         change_text = dialog.change_text()
         if not change_text.strip():
             self.app.show_error("Ändringstext krävs", "Skriv vad du vill ändra.")
             return
-        project = self._project
-        services = self.app.services
         self.app.invoker.run(
             lambda: services.request_project_change(
                 project.workspace, services.actor_label(), change_text

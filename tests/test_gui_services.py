@@ -426,6 +426,50 @@ class QuestionHelperTests(ServicesTestBase):
             with self.assertRaises(Exception):
                 services.question_helper(contract["run-id"], "Q-01: X?", "Förklara")
 
+    def test_change_helper_drafts_change_request(self):
+        services = self.make_services()
+        target = self.base / "workspaces" / "change-helper"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        run_id = contract["run-id"]
+        holder = {"path": str(target)}
+
+        def advice(adapter, role, package):
+            assert package["purpose"] == "OWNER_CHANGE_HELPER"
+            assert "projektet" in package["change-context"]
+            assert "exportera" in package["owner-message"]
+            return adapter._result(
+                role,
+                package,
+                {
+                    "explanation": "Du ber om en exportfunktion.",
+                    "suggested_reply": "Jag vill att programmet får en exportknapp.",
+                },
+            )
+
+        fake = ScriptedEngine("grok", holder, behaviors={"UNDERSTANDING": advice})
+        with mock.patch.object(
+            CommandCenter, "_helper_adapter", lambda self: ("grok", fake)
+        ):
+            result = services.change_helper(
+                run_id,
+                "Ägaren vill begära en ändring i projektet Demo "
+                "(senaste körning: COMPLETE).",
+                "Hjälp mig formulera: jag vill kunna exportera.",
+            )
+        self.assertEqual("grok", result["engine-id"])
+        self.assertIn("export", result["explanation"].lower())
+        self.assertIn("Jag vill", result["suggested_reply"])
+        invocations = list((services.paths.run(run_id) / "invocations").glob("*.json"))
+        self.assertTrue(invocations, "helper invocation was not recorded")
+        with self.assertRaises(ValueError):
+            services.change_helper(run_id, "kontext", "   ")
+
 
 class AssistantBotTests(ServicesTestBase):
     def test_bot_gets_run_context_and_conversation(self):
