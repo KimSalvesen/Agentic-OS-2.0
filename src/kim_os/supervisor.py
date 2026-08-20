@@ -230,19 +230,34 @@ class ExecutionSupervisor:
                 blocker = state.get("blocker") or {}
                 violating = (blocker.get("detail") or {}).get("paths") or []
                 failure = (blocker.get("detail") or {}).get("failure") or {}
+                # The approved write surface of the whole run: what any
+                # non-cancelled package may write. A "violation" that stays
+                # inside it (tests generating another package's artifact) is
+                # wrong-package attribution, not a workspace escape.
+                run_surface = [
+                    glob
+                    for other in work_packages
+                    if persisted.get(other["wp-id"], {}).get("state") != "CANCELLED"
+                    for glob in other.get("allowed-paths", [])
+                ]
+                forbidden = record.get("forbidden-paths", [])
                 if (
                     blocker.get("blocker-reason") == "SCOPE_VIOLATION"
                     and violating
-                    and all(is_ignorable_workspace_artifact(path) for path in violating)
+                    and all(
+                        not _matches_any(path, forbidden)
+                        and (
+                            is_ignorable_workspace_artifact(path)
+                            or _matches_any(path, run_surface)
+                        )
+                        for path in violating
+                    )
                 ):
-                    # The recorded violation consists solely of local build/test
-                    # cache byproducts; the blocker is defect evidence, not an
-                    # engine scope escape, so the package may run again.
                     state["state"] = "READY"
                     state["blocker"] = None
                     notes.append(
-                        f"{wp_id}: SCOPE_VIOLATION covered only ignorable cache "
-                        "artifacts; re-queued as READY"
+                        f"{wp_id}: SCOPE_VIOLATION stayed within the run's "
+                        "approved write surface; re-queued as READY"
                     )
                 elif (
                     blocker.get("blocker-reason")

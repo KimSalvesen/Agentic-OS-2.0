@@ -272,6 +272,46 @@ class RunnerDispatchTests(ExecutionRuntimeTestBase):
         self.assertFalse(exec_runner._blocked_only_on_transient_failures(run))
         self.assertFalse(exec_runner._blocked_only_on_transient_failures({"work-packages": {}}))
 
+    def test_recovery_requeues_scope_violation_inside_run_surface(self):
+        """Files inside another package's allowed paths are wrong-package
+
+        attribution, not a workspace escape; forbidden paths never qualify."""
+
+        from kim_os.execution import ExecutionRuntime
+        from kim_os.supervisor import ExecutionSupervisor
+        from kim_os.workpackages import WorkPackageStore
+
+        runtime, run_id, target = self._approved_execution_run("surface")
+        holder = {"path": str(target)}
+        adapters = {
+            engine: ScriptedEngine(engine, holder)
+            for engine in ("claude", "codex", "grok")
+        }
+        execution = ExecutionRuntime(paths=runtime.paths, adapters=adapters)
+        execution.plan(run_id)
+        records = WorkPackageStore(runtime.paths).list(run_id)
+        run = execution.run_store.get(run_id)
+        states = run["work-packages"]
+        wp_id = records[0]["wp-id"]
+
+        def block_with(paths):
+            states[wp_id]["state"] = "BLOCKED"
+            states[wp_id]["blocker"] = {
+                "blocker-reason": "SCOPE_VIOLATION",
+                "detail": {"paths": paths},
+            }
+
+        # Fallback plan allows '**': any workspace-relative path is inside
+        # the run surface and requeues.
+        block_with(["reports/performance.json"])
+        recovered, notes = ExecutionSupervisor.recover_states(records, states)
+        self.assertEqual("READY", recovered[wp_id]["state"])
+        self.assertTrue(any("approved write surface" in note for note in notes))
+        # Forbidden paths never qualify.
+        block_with(["KIM-BOOTSTRAP/handoff.json"])
+        recovered, _notes = ExecutionSupervisor.recover_states(records, states)
+        self.assertEqual("BLOCKED", recovered[wp_id]["state"])
+
     def test_runner_no_op_when_run_awaits_owner(self):
         runtime, run_id, target = self._approved_execution_run("runner-idem")
         paths = self._paths()
