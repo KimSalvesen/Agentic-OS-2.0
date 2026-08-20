@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime, timezone
@@ -188,6 +189,36 @@ class _StatusWriter:
         }
         self.write(phase, force=False, **({"detail": detail} if detail else {}))
 
+    def start_pulse(self, interval_seconds: float = 60.0) -> None:
+        """Keep the heartbeat fresh during long engine invocations.
+
+        Progress updates only fire on phase transitions; a 30-minute engine
+        call must not make a healthy runner look dead to observers."""
+
+        self._pulse_stop = threading.Event()
+
+        def pulse() -> None:
+            while not self._pulse_stop.wait(interval_seconds):
+                last = dict(self._last)
+                phase = str(last.get("phase") or "EXECUTING")
+                if phase in {"ENDED", "ERROR"}:
+                    return
+                extra = {
+                    key: value
+                    for key, value in last.items()
+                    if key
+                    not in {"run-id", "pid", "phase", "started-at", "heartbeat-at"}
+                }
+                self.write(phase, **extra)
+
+        thread = threading.Thread(target=pulse, name="kim-runner-pulse", daemon=True)
+        thread.start()
+
+    def stop_pulse(self) -> None:
+        stop = getattr(self, "_pulse_stop", None)
+        if stop is not None:
+            stop.set()
+
 
 TRANSIENT_BLOCKER_REASONS = {"REVIEW_INVOCATION_FAILED", "ENGINE_INVOCATION_FAILED"}
 
@@ -251,9 +282,11 @@ def run_detached(run_id: str, paths: RuntimePaths, repo_root: Path, log: TextIO)
     if not acquire_runner_lock(paths, run_id):
         print(f"{utc_now()} refusing start: runner lock is held", file=log, flush=True)
         return EXIT_ALREADY_RUNNING
+    status.start_pulse()
     try:
         return _run_locked(run_id, paths, repo_root, log, status)
     finally:
+        status.stop_pulse()
         release_runner_lock(paths, run_id)
 
 
