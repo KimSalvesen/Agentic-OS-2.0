@@ -450,7 +450,10 @@ class KimRuntime:
                 "the owner. Never turn workspace-write authority, execution approval, memory elevation, policy "
                 "activation, or verification authority into a project question; list those as future_system_gates. "
                 "Include the exact normalized workspace root, keep high-risk or external actions out of scope, do not "
-                "claim owner authority, and use supplemental inputs exactly when present."
+                "claim owner authority, and use supplemental inputs exactly when present. "
+                "The owner reads this contract in Swedish: write all owner-facing text (goal, scope, out_of_scope, "
+                "acceptance criteria rules, risks, questions, assumptions, default rationales) in Swedish; keep "
+                "identifiers, paths and commands as-is."
             ),
         )
         self._save_invocation_summary(run, result)
