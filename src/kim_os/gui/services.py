@@ -461,10 +461,22 @@ class CommandCenter:
                 ],
             }
         engine_id, adapter = self._helper_adapter()
+        intent_id = "intent-owner-assistant"
+        if run_id:
+            try:
+                intent_id = self.run_store.get(run_id).get(
+                    "intent-id", intent_id
+                )
+            except Exception:
+                pass
         package = {
             "context-package-id": new_id("ctx"),
             "context-role": "UNDERSTANDING",
             "purpose": "OWNER_ASSISTANT",
+            # Adapters organize their invocation files under a run directory;
+            # system-wide questions use a stable synthetic id.
+            "run-id": run_id or "run-owner-assistant",
+            "intent-id": intent_id,
             "kim-context": context,
             "conversation": conversation[-6:],
             "owner-message": text,
