@@ -152,6 +152,8 @@ RUNNER_PHASE_LABELS = {
     "STARTING": "startar",
     "PLANNING": "planerar arbetspaket",
     "PLANNING_CHANGE": "planerar ändring",
+    "REPLANNING": "planerar om efter blockering",
+    "RETRYING_TRANSIENT": "försöker igen efter motorfel",
     "EXECUTING": "exekverar",
     "ENDED": "avslutad",
     "ERROR": "fel — se logg",
@@ -164,6 +166,7 @@ NEXT_ACTION_LABELS = {
     "EXECUTE": "Fortsätter automatiskt",
     "PLAN_EXECUTION": "Planering väntar",
     "PLAN_EXECUTION_CHANGE": "Ändringsplanering väntar",
+    "REPLAN_BLOCKED": "Omplanering begärd — fortsätter automatiskt",
     "AWAIT_OWNER_APPROVAL": "Väntar på ditt godkännande",
     "NONE": "Ingen åtgärd",
 }

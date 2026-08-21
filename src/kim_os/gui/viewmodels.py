@@ -213,7 +213,8 @@ def blocker_vm(run: dict[str, Any], wps: list[WorkPackageVM]) -> BlockerVM | Non
         needed = "Ingenting — körningen kan återupptas automatiskt."
     elif resolution == "OWNER_DECISION_REQUIRED":
         needed = (
-            "Ditt beslut: begär ändring, återuppta med ny plan, eller avbryt körningen."
+            "Ditt beslut: PLANERA OM OCH FORTSÄTT (skriv gärna en instruktion), "
+            "ÅTERUPPTA (kör samma plan igen), eller AVBRYT KÖRNINGEN."
         )
     else:
         needed = resolution or "Se detaljer."

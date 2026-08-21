@@ -90,6 +90,19 @@ EXECUTION_ALLOWED_ACTIONS = (
 
 DEFAULT_WP_FORBIDDEN_PATHS = ["KIM-BOOTSTRAP/**", ".git/**"]
 
+# Verification commands run through shlex.split(posix=False) + subprocess
+# without any shell, so quotes survive into argv and shell features do not
+# exist. Every planning instruction carries this rule.
+VERIFICATION_COMMAND_RULE = (
+    " Verification commands are executed WITHOUT a shell: the command string "
+    "is split on whitespace and quotes are NOT removed, so never use quotes, "
+    "pipes, redirection, wildcards or pathspec tricks in a verification "
+    "command — only a plain executable followed by simple unquoted arguments "
+    "that work on Windows. When a check needs quoting or scripting, have the "
+    "work package write a small script file inside its own allowed paths and "
+    "run that file as the verification command."
+)
+
 
 class _LedgerJournal(SupervisorJournal):
     """Maps supervisor state changes onto the run's event ledger + projection."""
@@ -375,6 +388,71 @@ class ExecutionRuntime:
             },
         )
         return input_record
+
+    def request_blocked_replan(
+        self, run_id: str, actor_label: str, change_text: str = ""
+    ) -> dict[str, Any]:
+        """Owner decision on a BLOCKED run: replan the unresolved work.
+
+        Optional guidance text becomes an immutable human input the replanner
+        must read; it explains what went wrong or what to correct without
+        widening the frozen contract or an existing change mandate. No engine
+        runs here — next-action REPLAN_BLOCKED tells the detached runner to
+        perform the replanning."""
+
+        run = self._get_run(run_id)
+        if run["current-state"] != "BLOCKED":
+            raise InvalidTransitionError(
+                "Requesting a replan requires a BLOCKED execution run"
+            )
+        text = (change_text or "").strip()
+        input_record: dict[str, Any] | None = None
+        if text:
+            input_record = {
+                "input-id": new_id("input"),
+                "run-id": run_id,
+                "captured-at": utc_now(),
+                "kind": "OWNER_REPLAN_GUIDANCE",
+                "content": text,
+                "content-hash": hash_text(text),
+                "actor-label": actor_label,
+            }
+            self.run_store.save_human_input(run_id, input_record)
+        run["next-action"] = "REPLAN_BLOCKED"
+        payload: dict[str, Any] = {
+            "replan-blocked": True,
+            "notice": "Owner requested autonomous replanning of the blocked work",
+        }
+        if input_record is not None:
+            payload["input-id"] = input_record["input-id"]
+        self._emit(
+            run,
+            "CHANGE_REQUESTED",
+            actor={"type": "owner", "id": hash_text(actor_label)[:16]},
+            payload=payload,
+        )
+        return {
+            "run": self.run_store.get(run_id),
+            "input-id": input_record["input-id"] if input_record else None,
+        }
+
+    def _latest_guidance_input(self, run_id: str) -> dict[str, Any] | None:
+        """The newest owner replan guidance recorded for a run, if any."""
+
+        inputs_dir = self.paths.run(run_id) / "inputs"
+        latest: dict[str, Any] | None = None
+        for path in sorted(inputs_dir.glob("*.json")):
+            try:
+                record = self.run_store.get_human_input(run_id, path.stem)
+            except Exception:
+                continue
+            if record.get("kind") != "OWNER_REPLAN_GUIDANCE":
+                continue
+            if latest is None or str(record.get("captured-at", "")) > str(
+                latest.get("captured-at", "")
+            ):
+                latest = record
+        return latest
 
     def _latest_change_input(self, run_id: str) -> dict[str, Any] | None:
         """The newest recorded owner change request for a run, if any."""
@@ -717,7 +795,7 @@ class ExecutionRuntime:
                     "when it genuinely cannot be verified without physical owner "
                     "input (real photographs, physical control measurements) — be "
                     "listed in owner_parked_criteria with the concrete physical "
-                    "evidence the owner must supply."
+                    "evidence the owner must supply." + VERIFICATION_COMMAND_RULE
                 ),
             )
             if (
@@ -918,6 +996,9 @@ class ExecutionRuntime:
         if change_input is not None:
             package["planning-mode"] = "OWNER_RESULT_CHANGE"
             package["owner-change-request"] = change_input["content"]
+        guidance_input = self._latest_guidance_input(run_id)
+        if guidance_input is not None:
+            package["owner-guidance"] = guidance_input["content"]
         package["package-hash"] = hash_json(package)
         instruction = (
             "The previous plan blocked on the evidence in replan-context. "
@@ -943,6 +1024,13 @@ class ExecutionRuntime:
                 "forbidden paths. The frozen acceptance criteria may never be "
                 "weakened."
             )
+        if guidance_input is not None:
+            instruction += (
+                " owner-guidance is the owner's direct instruction about why "
+                "the previous plan blocked and what to correct — follow it; "
+                "it never widens the frozen contract or the change mandate."
+            )
+        instruction += VERIFICATION_COMMAND_RULE
         result = decision.adapter.invoke(
             role=decision.adapter_role,
             context_package=package,
@@ -1594,7 +1682,7 @@ class ExecutionRuntime:
                     "additional work packages that implement the requested change, "
                     "with concrete verification commands runnable inside the "
                     "workspace. If the change would require widening the contract "
-                    "scope, return no work packages."
+                    "scope, return no work packages." + VERIFICATION_COMMAND_RULE
                 ),
             )
             if result.ok and result.normalized:
@@ -1686,6 +1774,11 @@ class ExecutionRuntime:
             and run.get("next-action") == "PLAN_EXECUTION_CHANGE"
         ):
             return {"run": run, "resume-type": "PLAN_CHANGE_REQUIRED"}
+        if (
+            run["current-state"] == "BLOCKED"
+            and run.get("next-action") == "REPLAN_BLOCKED"
+        ):
+            return {"run": run, "resume-type": "REPLAN_BLOCKED"}
         if run["current-state"] in {"PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}:
             if run["current-state"] in {"RUNNING", "VERIFYING"}:
                 # The process died mid-flight; recovery re-enters through PLANNED.

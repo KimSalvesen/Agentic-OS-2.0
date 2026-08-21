@@ -227,6 +227,8 @@ class RunDetailView(QWidget):
         actions = hbox(spacing=10)
         self.contract_button = QPushButton("ÖPPNA KONTRAKTET")
         self.contract_button.setObjectName("Success")
+        self.replan_button = QPushButton("PLANERA OM OCH FORTSÄTT")
+        self.replan_button.setObjectName("Primary")
         self.resume_button = QPushButton("ÅTERUPPTA")
         self.resume_button.setObjectName("Primary")
         self.stop_button = QPushButton("STOPPA")
@@ -241,6 +243,7 @@ class RunDetailView(QWidget):
         self.unarchive_button.setObjectName("Ghost")
         actions.addWidget(self.contract_button)
         actions.addWidget(self.result_button)
+        actions.addWidget(self.replan_button)
         actions.addWidget(self.resume_button)
         actions.addWidget(self.stop_button)
         actions.addWidget(self.cancel_button)
@@ -267,6 +270,7 @@ class RunDetailView(QWidget):
 
         self.contract_button.clicked.connect(self._show_contract)
         self.result_button.clicked.connect(self._show_result)
+        self.replan_button.clicked.connect(self._replan)
         self.resume_button.clicked.connect(self._resume)
         self.stop_button.clicked.connect(self._stop)
         self.cancel_button.clicked.connect(self._cancel)
@@ -401,9 +405,18 @@ class RunDetailView(QWidget):
             and run.state in {"APPROVED", "PLANNED", "RUNNING", "VERIFYING", "BLOCKED"}
         )
         self.resume_button.setVisible(can_resume)
+        needs_owner = blocker is not None and blocker.needs_owner
+        self.replan_button.setVisible(
+            is_execution
+            and not terminal
+            and not run.runner_active
+            and run.state == "BLOCKED"
+            and needs_owner
+        )
         self.archive_button.setVisible(terminal and not run.archived)
         self.unarchive_button.setVisible(run.archived)
         for button in (
+            self.replan_button,
             self.resume_button,
             self.stop_button,
             self.cancel_button,
@@ -479,6 +492,59 @@ class RunDetailView(QWidget):
         self._action_busy = busy
         for button in (self.resume_button, self.stop_button, self.cancel_button):
             button.setEnabled(not busy)
+
+    def _replan(self) -> None:
+        """Owner decision on a blocked run: replan autonomously and continue.
+
+        The instruction text is optional — an empty box means "replan from
+        the blocker evidence alone"."""
+
+        if not self.run_id or self._action_busy:
+            return
+        from .contract import ChangeDialog
+        from PySide6.QtWidgets import QDialog
+
+        run_id = self.run_id
+        services = self.app.services
+
+        def helper(message, done, failed):
+            self.app.invoker.run(
+                lambda: services.change_helper(
+                    run_id,
+                    "Ägarens körning är blockerad och ska planeras om. Ägaren "
+                    "vill formulera en instruktion till omplaneringen.",
+                    message,
+                ),
+                on_done=done,
+                on_error=failed,
+            )
+
+        dialog = ChangeDialog(
+            self,
+            "Planera om — instruktion till planeringen (valfritt)",
+            helper=helper,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        change_text = dialog.change_text()
+        self._set_action_busy(True)
+        self.app.invoker.run(
+            lambda: services.replan_blocked_run(
+                run_id, services.actor_label(), change_text
+            ),
+            on_done=lambda _outcome: (
+                self._set_action_busy(False),
+                self.app.toast(
+                    "Beslutet är registrerat — KIM OS planerar om och fortsätter autonomt."
+                ),
+                self.load(run_id),
+                self.app.refresh_now(),
+            ),
+            on_error=lambda msg, tech: (
+                self._set_action_busy(False),
+                self.app.show_error("Omplaneringen kunde inte startas", msg, tech),
+            ),
+        )
 
     def _resume(self) -> None:
         if not self.run_id or self._action_busy:

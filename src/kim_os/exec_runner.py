@@ -332,6 +332,19 @@ def _run_locked(
             return EXIT_OK
         status.write("EXECUTING")
         outcome = execution.execute(run_id)
+    elif resume_type == "REPLAN_BLOCKED":
+        # Owner decided: replan the blocked work autonomously, then continue.
+        status.write("REPLANNING")
+        from .errors import InvalidTransitionError
+
+        try:
+            execution.replan_blocked(run_id)
+        except InvalidTransitionError as exc:
+            print(f"{utc_now()} replanning failed: {exc}", file=log, flush=True)
+            status.write("ENDED", **{"final-state": "BLOCKED"})
+            return EXIT_OK
+        status.write("EXECUTING")
+        outcome = execution.execute(run_id)
     elif resume_type == "EXECUTE":
         status.write("EXECUTING")
         outcome = execution.execute(run_id, resumed=bool(resumed.get("resumed")))

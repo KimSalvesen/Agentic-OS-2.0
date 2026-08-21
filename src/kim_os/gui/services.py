@@ -748,6 +748,22 @@ class CommandCenter:
             self._spawn_runner_locked(run_id)
             return outcome
 
+    def replan_blocked_run(
+        self, run_id: str, actor: str, change_text: str = ""
+    ) -> dict[str, Any]:
+        """Owner decision on a blocked run: replan autonomously and continue.
+
+        Optional guidance text is recorded as an immutable human input and
+        handed to the planning engine; the replanning itself happens in the
+        detached runner, never in the GUI process."""
+
+        with self._action_lock:
+            outcome = self._execution().request_blocked_replan(
+                run_id, actor, change_text
+            )
+            self._spawn_runner_locked(run_id)
+            return outcome
+
     def request_project_change(
         self, workspace: str, actor: str, change_text: str
     ) -> dict[str, Any]:
