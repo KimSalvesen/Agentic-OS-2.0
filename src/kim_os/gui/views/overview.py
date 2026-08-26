@@ -18,12 +18,7 @@ class OverviewView(QWidget):
 
         title = QLabel(texts.APP_TITLE)
         title.setObjectName("H1")
-        self.status_chip = StatusChip("", "idle", app.palette_map)
-        head = hbox()
-        head.addWidget(title)
-        head.addStretch(1)
-        head.addWidget(self.status_chip)
-        outer.addLayout(head)
+        outer.addWidget(title)
 
         cards = hbox(spacing=12)
         self.card_projects = StatCard("AKTIVA PROJEKT")
@@ -63,8 +58,15 @@ class OverviewView(QWidget):
         self.current_progress = QLabel("")
         self.current_progress.setObjectName("Dim")
         self.current_wp = QLabel("")
+        self.current_wp.setObjectName("WorkingTitle")
         self.current_wp.setWordWrap(True)
         selectable(self.current_wp)
+        self.current_goal = QLabel("")
+        self.current_goal.setObjectName("Dim")
+        self.current_goal.setWordWrap(True)
+        selectable(self.current_goal)
+        self.current_next = QLabel("")
+        self.current_next.setWordWrap(True)
         self.current_elapsed = QLabel("")
         self.current_elapsed.setObjectName("Dim")
         self.current_events_title = QLabel("SENASTE HÄNDELSER")
@@ -74,6 +76,8 @@ class OverviewView(QWidget):
         selectable(self.current_events)
         self.current_card.box.addWidget(self.current_progress)
         self.current_card.box.addWidget(self.current_wp)
+        self.current_card.box.addWidget(self.current_goal)
+        self.current_card.box.addWidget(self.current_next)
         self.current_card.box.addWidget(self.current_elapsed)
         self.current_card.box.addWidget(self.current_events_title)
         self.current_card.box.addWidget(self.current_events)
@@ -92,8 +96,6 @@ class OverviewView(QWidget):
 
     def refresh(self, snapshot: SnapshotVM) -> None:
         palette = self.app.palette_map
-        self.status_chip.set_palette(palette)
-        self.status_chip.set_status(snapshot.system_status_label, snapshot.system_tone)
         self.card_projects.set_value(snapshot.active_project_count)
         self.card_runs.set_value(len(snapshot.active_runs))
         self.card_decisions.set_value(len(snapshot.decisions))
@@ -108,6 +110,8 @@ class OverviewView(QWidget):
             self.current_bar.setVisible(False)
             self.current_progress.setText("")
             self.current_wp.setText("")
+            self.current_goal.setText("")
+            self.current_next.setText("")
             self.current_elapsed.setText("")
             self.current_events_title.setVisible(False)
             self.current_events.setText(
@@ -140,14 +144,20 @@ class OverviewView(QWidget):
                 None,
             )
             if active_wp is not None:
-                goal = active_wp.goal[:140] + ("…" if len(active_wp.goal) > 140 else "")
                 self.current_wp.setText(
-                    f"● {active_wp.number} — {active_wp.state_label.lower()}"
+                    f"{active_wp.number} · {active_wp.state_label}"
                     + (f" ({active_wp.engine_name})" if active_wp.engine else "")
-                    + (f": {goal}" if goal else "")
                 )
+                goal = active_wp.goal[:220] + ("…" if len(active_wp.goal) > 220 else "")
+                self.current_goal.setText(goal)
             else:
                 self.current_wp.setText("")
+                self.current_goal.setText("")
+            self.current_next.setText(
+                f"Nästa steg: {current.next_action_label}"
+                if current.next_action_label
+                else ""
+            )
             self.current_elapsed.setText(f"Tid: {current.elapsed}")
             self.current_events_title.setVisible(bool(snapshot.recent_events))
             self.current_events.setText(

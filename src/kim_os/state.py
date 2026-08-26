@@ -32,6 +32,7 @@ class RuntimePaths:
             instance.approvals,
             instance.receipts,
             instance.checkpoints,
+            instance.assistant_attachments,
             instance.config,
             instance.logs,
         ):
@@ -57,6 +58,12 @@ class RuntimePaths:
     @property
     def checkpoints(self) -> Path:
         return self.root / "checkpoints"
+
+    @property
+    def assistant_attachments(self) -> Path:
+        """Owner-supplied local images used by the advisory assistant."""
+
+        return self.root / "assistant-attachments"
 
     @property
     def config(self) -> Path:

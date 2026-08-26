@@ -144,6 +144,70 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertIn("Verifiering — klar", decoded)
         self.assertIn("Kim ", decoded)
 
+    def test_assistant_image_is_passed_with_observed_image_flag(self):
+        adapter = CodexAdapter(self.paths, self.repo, executable="codex-test")
+        adapter._capability = EngineCapability(
+            "codex",
+            "Codex",
+            "AVAILABLE",
+            "EXPERIMENTAL",
+            "codex-cli 9.9.9",
+            "codex-test",
+            ("UNDERSTANDING", "VERIFICATION"),
+        )
+        adapter._exec_help = "--json --cd --image"
+        image_path = self.paths.assistant_attachments / "marked.png"
+        image_path.write_bytes(b"local-image")
+        context = {
+            "context-package-id": "ctx-image",
+            "run-id": "run-image",
+            "intent-id": "intent-image",
+            "package-hash": "abc",
+            "attachments": [{"type": "image", "path": str(image_path)}],
+        }
+        completed = subprocess.CompletedProcess([], 1, stdout="", stderr="fake failure")
+        with patch("kim_os.engines.codex.subprocess.run", return_value=completed) as run:
+            adapter.invoke(
+                role="UNDERSTANDING",
+                context_package=context,
+                output_schema={"type": "object"},
+                instruction="Förklara bilden",
+            )
+        command = run.call_args.args[0]
+        self.assertIn("--image", command)
+        self.assertIn(str(image_path), command)
+
+    def test_assistant_image_outside_state_root_is_refused(self):
+        adapter = CodexAdapter(self.paths, self.repo, executable="codex-test")
+        adapter._capability = EngineCapability(
+            "codex",
+            "Codex",
+            "AVAILABLE",
+            "EXPERIMENTAL",
+            "codex-cli 9.9.9",
+            "codex-test",
+            ("UNDERSTANDING", "VERIFICATION"),
+        )
+        adapter._exec_help = "--image"
+        outside = Path(self.temp.name) / "outside.png"
+        outside.write_bytes(b"not-approved")
+        context = {
+            "context-package-id": "ctx-outside-image",
+            "run-id": "run-outside-image",
+            "intent-id": "intent-outside-image",
+            "package-hash": "abc",
+            "attachments": [{"type": "image", "path": str(outside)}],
+        }
+        result = adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=context,
+            output_schema={"type": "object"},
+            instruction="Förklara bilden",
+        )
+        self.assertEqual(
+            "ATTACHMENT_OUTSIDE_STATE_ROOT", result.failure["failure-code"]
+        )
+
     def test_fake_codex_process_round_trips_utf8_stdin_stdout_and_stderr(self):
         fake = Path(self.temp.name) / "fake_codex.py"
         fake.write_text(

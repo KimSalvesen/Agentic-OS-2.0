@@ -15,10 +15,27 @@ NAV_ITEMS = (
     ("projects", "Projekt"),
     ("runs", "Aktiva körningar"),
     ("decisions", "Väntande beslut"),
-    ("results", "Resultat"),
+    ("results", "Resultat att testa"),
     ("engines", "Agenter"),
     ("history", "Historik / Kvitton"),
     ("settings", "Inställningar"),
+)
+
+NAV_GROUPS = (
+    ("START", (("overview", "Översikt"), ("new-project", "Nytt projekt"))),
+    ("ARBETE", (("projects", "Projekt"), ("runs", "Aktiva körningar"))),
+    (
+        "BEHÖVER DIG",
+        (("decisions", "Väntande beslut"), ("results", "Resultat att testa")),
+    ),
+    (
+        "SYSTEM",
+        (
+            ("engines", "Agenter"),
+            ("history", "Historik / Kvitton"),
+            ("settings", "Inställningar"),
+        ),
+    ),
 )
 
 SYSTEM_STATUS = {

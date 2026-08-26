@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -28,6 +30,27 @@ from ..widgets import (
     selectable,
     vbox,
 )
+
+
+_NUMBERED_CHECKPOINT = re.compile(r"(?:^|\s)\((\d{1,2})\)\s+")
+
+
+def _split_work_package_goal(goal: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Split planner prose into its lead and explicit ``(n)`` checkpoints."""
+
+    normalized = re.sub(r"\s+", " ", goal or "").strip()
+    matches = list(_NUMBERED_CHECKPOINT.finditer(normalized))
+    if not matches:
+        return normalized, ()
+
+    lead = normalized[: matches[0].start()].strip()
+    checkpoints: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(normalized)
+        body = normalized[match.end() : end].strip()
+        if body:
+            checkpoints.append((match.group(1), body))
+    return lead, tuple(checkpoints)
 
 
 class RunsView(QWidget):
@@ -91,29 +114,97 @@ class RunsView(QWidget):
 
 
 class WorkPackageDialog(QDialog):
-    """Detaljer för ett arbetspaket; enkel default, allt bakom en dialog."""
+    """Skannbara arbetspaketdetaljer med full spårbarhet vid behov."""
 
     def __init__(self, parent: QWidget, wp: WorkPackageVM) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{wp.number} — detaljer")
-        self.setMinimumSize(620, 420)
+        self.setMinimumSize(680, 500)
+        self.resize(760, 640)
         box = QVBoxLayout(self)
-        title = QLabel(wp.goal or wp.number)
-        title.setObjectName("H2")
-        title.setWordWrap(True)
-        box.addWidget(title)
-        rows = [
-            ("Status", f"{wp.symbol} {wp.state_label}"),
+        box.setContentsMargins(18, 18, 18, 14)
+        box.setSpacing(12)
+
+        head = hbox()
+        heading = QVBoxLayout()
+        heading.setContentsMargins(0, 0, 0, 0)
+        heading.setSpacing(2)
+        eyebrow = QLabel("ARBETSPAKET")
+        eyebrow.setObjectName("Dim")
+        title = QLabel(wp.number)
+        title.setObjectName("WorkPackageTitle")
+        heading.addWidget(eyebrow)
+        heading.addWidget(title)
+        head.addLayout(heading)
+        head.addStretch(1)
+        app = getattr(parent, "app", None)
+        palette = getattr(app, "palette_map", {})
+        head.addWidget(StatusChip(f"{wp.symbol} {wp.state_label}", wp.tone, palette))
+        box.addLayout(head)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("WorkPackageScroll")
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        content_box = vbox(content, margin=0, spacing=10)
+        scroll.setWidget(content)
+        box.addWidget(scroll, 1)
+
+        if wp.state == "BLOCKED" or wp.blocker_label:
+            blocked = Card()
+            blocked.setObjectName("BlockedCard")
+            blocked_title = QLabel("VARFÖR DET STANNADE")
+            blocked_title.setObjectName("H2")
+            blocked.box.addWidget(blocked_title)
+            reason = QLabel(wp.blocker_label or "Arbetspaketet är blockerat.")
+            reason.setObjectName("WorkPackageBlocker")
+            reason.setWordWrap(True)
+            selectable(reason)
+            blocked.box.addWidget(reason)
+            tried = QLabel(
+                f"Försökt: {wp.attempts} körning(ar) · "
+                f"{wp.repair_loops} reparationsloop(ar)"
+            )
+            tried.setObjectName("Dim")
+            blocked.box.addWidget(tried)
+            content_box.addWidget(blocked)
+
+        overview = Card()
+        overview_title = QLabel("ÖVERSIKT")
+        overview_title.setObjectName("H2")
+        overview.box.addWidget(overview_title)
+        for key, value in (
             ("Motor", wp.engine_name),
-            ("Försök", str(wp.attempts)),
-            ("Reparationsloopar", str(wp.repair_loops)),
             ("Startad", format_datetime(wp.started_at)),
             ("Avslutad", format_datetime(wp.ended_at)),
-        ]
-        if wp.blocker_label:
-            rows.append(("Blockerad därför att", wp.blocker_label))
-        for key, value in rows:
-            box.addWidget(KeyValueRow(key, value))
+            ("Försök", str(wp.attempts)),
+            ("Reparationsloopar", str(wp.repair_loops)),
+        ):
+            overview.box.addWidget(KeyValueRow(key, value))
+        content_box.addWidget(overview)
+
+        lead, checkpoints = _split_work_package_goal(wp.goal)
+        assignment = Card()
+        assignment_title = QLabel("UPPDRAG")
+        assignment_title.setObjectName("H2")
+        assignment.box.addWidget(assignment_title)
+        assignment_text = QLabel(lead or "Ingen uppdragsbeskrivning sparades.")
+        assignment_text.setObjectName("WorkPackageLead")
+        assignment_text.setWordWrap(True)
+        selectable(assignment_text)
+        assignment.box.addWidget(assignment_text)
+        if checkpoints:
+            points = Disclosure(f"Visa {len(checkpoints)} kontrollpunkter")
+            points.setObjectName("WorkPackageCheckpoints")
+            for number, checkpoint in checkpoints:
+                point = QLabel(f"{number}.  {checkpoint}")
+                point.setObjectName("WorkPackageCheckpoint")
+                point.setWordWrap(True)
+                selectable(point)
+                points.content_box.addWidget(point)
+            assignment.box.addWidget(points)
+        content_box.addWidget(assignment)
+
         tech = Disclosure("Visa tekniska detaljer")
         tech.content_box.addWidget(KeyValueRow("WP id", wp.wp_id))
         tech.content_box.addWidget(
@@ -130,13 +221,28 @@ class WorkPackageDialog(QDialog):
         if wp.last_review:
             review = f"{wp.last_review.get('engine-id', '')}: {wp.last_review.get('result', '')}"
             tech.content_box.addWidget(KeyValueRow("Senaste granskning", review))
-        box.addWidget(tech)
-        box.addStretch(1)
+        content_box.addWidget(tech)
+        content_box.addStretch(1)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.button(QDialogButtonBox.StandardButton.Close).setText("Stäng")
+        if app is not None and callable(getattr(app, "_open_assistant", None)):
+            ask = buttons.addButton(
+                "FRÅGA ASSISTENTEN", QDialogButtonBox.ButtonRole.ActionRole
+            )
+            ask.clicked.connect(lambda: self._ask_assistant(app, wp))
         buttons.rejected.connect(self.reject)
-        buttons.clicked.connect(lambda _b: self.accept())
+        buttons.button(QDialogButtonBox.StandardButton.Close).clicked.connect(self.accept)
         box.addWidget(buttons)
+
+    def _ask_assistant(self, app, wp: WorkPackageVM) -> None:
+        state = wp.state_label.lower()
+        reason = f" Blockeringsorsaken är: {wp.blocker_label}." if wp.blocker_label else ""
+        app._open_assistant(
+            f"Hjälp mig förstå {wp.number}, som är {state}.{reason}\n\n"
+            "Sammanfatta vad arbetspaketet försöker göra och förklara nästa rimliga steg."
+        )
+        self.accept()
 
 
 class RunDetailView(QWidget):

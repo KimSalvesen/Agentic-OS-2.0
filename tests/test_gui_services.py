@@ -472,6 +472,13 @@ class QuestionHelperTests(ServicesTestBase):
 
 
 class AssistantBotTests(ServicesTestBase):
+    def test_bot_schema_keeps_answers_and_actions_compact(self):
+        properties = CommandCenter.BOT_SCHEMA["properties"]
+        self.assertEqual(1400, properties["answer"]["maxLength"])
+        self.assertEqual(4, properties["steps"]["maxItems"])
+        self.assertEqual(220, properties["steps"]["items"]["maxLength"])
+        self.assertEqual(2, properties["suggested-actions"]["maxItems"])
+
     def test_bot_gets_run_context_and_conversation(self):
         services = self.make_services()
         _, run_id, target = self.awaiting_result_run("bot-run")
@@ -517,6 +524,64 @@ class AssistantBotTests(ServicesTestBase):
         system = seen["kim-context"]["system"]
         self.assertTrue(system["runs"])
         self.assertTrue(system["pending-decisions"])
+
+    def test_bot_image_uses_vision_adapter_and_preserves_markers(self):
+        services = self.make_services()
+        image_path = services.paths.assistant_attachments / "owner-marked.png"
+        image_path.write_bytes(b"local-owner-image")
+        seen = {}
+
+        def answer(adapter, role, package):
+            seen.update(package)
+            return adapter._result(
+                role,
+                package,
+                {
+                    "answer": "Markering 1 ligger vid felraden.",
+                    "steps": ["Öppna felraden."],
+                    "suggested-actions": ["OPEN_RUN"],
+                },
+            )
+
+        fake = ScriptedEngine("codex", {"path": str(self.base)}, behaviors={"UNDERSTANDING": answer})
+        with mock.patch.object(
+            CommandCenter,
+            "_image_helper_adapter",
+            lambda self: ("codex", fake),
+        ):
+            result = services.ask_bot(
+                None,
+                [],
+                "Vad visar markering 1?",
+                attachments=[
+                    {
+                        "type": "image",
+                        "path": str(image_path),
+                        "source-name": "skärmbild.png",
+                        "markers": [
+                            {"number": 1, "x-percent": 72.5, "y-percent": 44.0}
+                        ],
+                    }
+                ],
+            )
+        self.assertEqual("codex", result["engine-id"])
+        self.assertIn("Markering 1", result["answer"])
+        attachment = seen["attachments"][0]
+        self.assertEqual("skärmbild.png", attachment["source-name"])
+        self.assertEqual(72.5, attachment["markers"][0]["x-percent"])
+        self.assertEqual(64, len(attachment["sha256"]))
+
+    def test_bot_refuses_image_outside_local_attachment_root(self):
+        services = self.make_services()
+        outside = self.base / "outside.png"
+        outside.write_bytes(b"outside")
+        with self.assertRaisesRegex(ValueError, "utanför"):
+            services.ask_bot(
+                None,
+                [],
+                "Vad är detta?",
+                attachments=[{"type": "image", "path": str(outside)}],
+            )
 
 
 class DefaultsTests(ServicesTestBase):

@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
+    QDockWidget,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QStackedWidget,
     QStatusBar,
     QSystemTrayIcon,
@@ -44,6 +46,7 @@ from .views.overview import OverviewView
 from .views.projects import ProjectDetailView, ProjectsView
 from .views.results import ResultDetailView, ResultsView
 from .views.runs import RunDetailView, RunsView
+from .views.assistant import AssistantPanel
 
 POLL_INTERVAL_MS = 2000
 
@@ -90,9 +93,25 @@ class MainWindow(QMainWindow):
         self.nav = QListWidget()
         self.nav.setObjectName("Nav")
         self._nav_ids: list[str] = []
-        for nav_id, label in texts.NAV_ITEMS:
-            self.nav.addItem(QListWidgetItem(label))
-            self._nav_ids.append(nav_id)
+        self._nav_rows: dict[str, int] = {}
+        self._nav_id_by_row: dict[int, str] = {}
+        self._nav_group_rows: list[int] = []
+        for group, items in texts.NAV_GROUPS:
+            group_item = QListWidgetItem(group)
+            group_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            group_font = group_item.font()
+            group_font.setBold(True)
+            group_font.setPointSize(8)
+            group_item.setFont(group_font)
+            group_item.setForeground(QColor(self.palette_map["dim"]))
+            self.nav.addItem(group_item)
+            self._nav_group_rows.append(self.nav.count() - 1)
+            for nav_id, label in items:
+                self.nav.addItem(QListWidgetItem(label))
+                row = self.nav.count() - 1
+                self._nav_ids.append(nav_id)
+                self._nav_rows[nav_id] = row
+                self._nav_id_by_row[row] = nav_id
         self.nav.currentRowChanged.connect(self._nav_changed)
         side_box.addWidget(self.nav, 1)
         outer.addWidget(sidebar)
@@ -110,11 +129,10 @@ class MainWindow(QMainWindow):
         self.view_title = QLabel("Översikt")
         self.view_title.setObjectName("ViewTitle")
         self.system_chip = StatusChip("", "idle", self.palette_map)
-        from PySide6.QtWidgets import QPushButton
-
-        self.assistant_button = QPushButton("FRÅGA GROK")
+        self.assistant_button = QPushButton("ASSISTENT")
         self.assistant_button.setObjectName("Ghost")
-        self.assistant_button.clicked.connect(self._open_assistant)
+        self.assistant_button.setCheckable(True)
+        self.assistant_button.clicked.connect(self._toggle_assistant)
         top_box.addWidget(self.view_title)
         top_box.addStretch(1)
         top_box.addWidget(self.assistant_button)
@@ -159,6 +177,26 @@ class MainWindow(QMainWindow):
         for page in self._pages.values():
             self.stack.addWidget(page)
 
+        self.assistant_panel = AssistantPanel(self)
+        self.assistant_dock = QDockWidget("KIM-assistent", self)
+        self.assistant_dock.setObjectName("AssistantDock")
+        self.assistant_dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea
+            | Qt.DockWidgetArea.RightDockWidgetArea
+        )
+        self.assistant_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetClosable
+            | QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        self.assistant_dock.setMinimumWidth(410)
+        self.assistant_dock.setWidget(self.assistant_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.assistant_dock)
+        self.assistant_dock.visibilityChanged.connect(
+            self._assistant_visibility_changed
+        )
+        self.assistant_dock.hide()
+
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage(
             "Command Center visar kanonisk KIM OS-state. Autonoma körningar "
@@ -166,7 +204,7 @@ class MainWindow(QMainWindow):
         )
 
         self.apply_theme()
-        self.nav.setCurrentRow(0)
+        self.navigate("overview")
 
         # System tray: closing the window while KIM OS works minimizes to the
         # tray instead of disappearing; the detached runs continue either way.
@@ -229,16 +267,21 @@ class MainWindow(QMainWindow):
     def apply_theme(self) -> None:
         self.setStyleSheet(theme.stylesheet(self.palette_map))
         self.system_chip.set_palette(self.palette_map)
+        for row in self._nav_group_rows:
+            item = self.nav.item(row)
+            if item is not None:
+                item.setForeground(QColor(self.palette_map["dim"]))
 
     # ------------------------------------------------------------- navigation
 
     def _nav_changed(self, row: int) -> None:
-        if 0 <= row < len(self._nav_ids):
-            self._show_page(self._nav_ids[row])
+        nav_id = self._nav_id_by_row.get(row)
+        if nav_id:
+            self._show_page(nav_id)
 
     def navigate(self, nav_id: str) -> None:
-        if nav_id in self._nav_ids:
-            self.nav.setCurrentRow(self._nav_ids.index(nav_id))
+        if nav_id in self._nav_rows:
+            self.nav.setCurrentRow(self._nav_rows[nav_id])
         else:
             self._show_page(nav_id)
 
@@ -255,6 +298,8 @@ class MainWindow(QMainWindow):
         }
         self.view_title.setText(titles.get(page_id) or detail_titles.get(page_id, ""))
         self.stack.setCurrentWidget(page)
+        if self.assistant_dock.isVisible():
+            self.assistant_panel.refresh_context()
         if self.current_snapshot is not None and hasattr(page, "refresh"):
             page.refresh(self.current_snapshot)
 
@@ -317,10 +362,9 @@ class MainWindow(QMainWindow):
             self.tray.setToolTip(
                 f"{texts.APP_TITLE} — {snapshot.system_status_label}"
             )
-        decisions = len(snapshot.decisions)
-        row = self._nav_ids.index("decisions")
-        label = dict(texts.NAV_ITEMS)["decisions"]
-        self.nav.item(row).setText(f"{label}  ({decisions})" if decisions else label)
+        self._set_nav_count("runs", len(snapshot.active_runs))
+        self._set_nav_count("decisions", len(snapshot.decisions))
+        self._set_nav_count("results", len(snapshot.results_waiting))
         current = self.stack.currentWidget()
         for page in self._pages.values():
             if page is current and hasattr(page, "refresh"):
@@ -335,6 +379,15 @@ class MainWindow(QMainWindow):
             self._distribute(self.current_snapshot)
 
     # -------------------------------------------------------------- assistant
+
+    def _set_nav_count(self, nav_id: str, count: int) -> None:
+        row = self._nav_rows.get(nav_id)
+        if row is None:
+            return
+        label = dict(texts.NAV_ITEMS)[nav_id]
+        item = self.nav.item(row)
+        if item is not None:
+            item.setText(f"{label}  ({count})" if count else label)
 
     def assistant_context(self) -> tuple[str | None, str]:
         """What the owner is looking at right now: (run_id | None, label)."""
@@ -362,12 +415,27 @@ class MainWindow(QMainWindow):
             return run.run_id, f"{run.project_name} (pågående körning)"
         return None, "hela systemet"
 
-    def _open_assistant(self) -> None:
-        if not hasattr(self, "_assistant"):
-            from .views.assistant import AssistantDialog
+    def _assistant_visibility_changed(self, visible: bool) -> None:
+        self.assistant_button.setChecked(visible)
+        if visible:
+            self.assistant_panel.refresh_context()
 
-            self._assistant = AssistantDialog(self)
-        self._assistant.open_for_context()
+    def _toggle_assistant(self) -> None:
+        if self.assistant_dock.isVisible():
+            self.assistant_dock.hide()
+        else:
+            self._open_assistant()
+
+    def _open_assistant(self, prefill: str = "") -> None:
+        self.assistant_panel.open_for_context(prefill)
+        self.assistant_dock.show()
+        preferred_width = min(520, max(410, self.width() // 3))
+        self.resizeDocks(
+            [self.assistant_dock],
+            [preferred_width],
+            Qt.Orientation.Horizontal,
+        )
+        self.assistant_dock.raise_()
 
     # ------------------------------------------------------------------ misc
 
@@ -391,8 +459,17 @@ class MainWindow(QMainWindow):
         box.setText(f"{title}\n\n{message}")
         if technical:
             box.setDetailedText(technical)
-        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        ask_assistant = box.addButton(
+            "FRÅGA ASSISTENTEN", QMessageBox.ButtonRole.ActionRole
+        )
+        box.addButton(QMessageBox.StandardButton.Ok)
         box.exec()
+        if box.clickedButton() is ask_assistant:
+            self._open_assistant(
+                "Jag fick detta fel i Command Center:\n\n"
+                f"{title}\n{message}\n\n"
+                "Förklara vad det betyder och vad jag bör göra härnäst."
+            )
 
     # -------------------------------------------------------------- tray/close
 

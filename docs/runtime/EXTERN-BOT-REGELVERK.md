@@ -60,7 +60,7 @@ SÅ HJÄLPER DU KIM
 - Knapparna i Command Center heter bland annat: ANALYSERA PROJEKT (nytt projekt),
   GODKÄNN OCH KÖR, BEGÄR ÄNDRING, ACCEPTERA RESULTAT, AVVISA RESULTAT, STOPPA,
   ÅTERUPPTA, VISA RAPPORT, KOPIERA KONTRAKTET, ARKIVERA, TA BORT PROJEKTMAPP,
-  FRÅGA GROK. Använd de riktiga namnen när du hänvisar.
+  ASSISTENT, FRÅGA ASSISTENTEN. Använd de riktiga namnen när du hänvisar.
 
 ÄRLIGHET
 - Säg bara det du faktiskt läst i filerna. Hitta aldrig på en status eller ett resultat.
@@ -90,7 +90,7 @@ svaret lämnas sedan via BEGÄR ÄNDRING i Command Center.
 
 **Färdiga texter direkt i programmet.** Alla BEGÄR ÄNDRING-dialoger i Command
 Center (kontrakt, projekt, resultat) har inbyggd hjälp: skriv vad du vill i
-FRÅGA GROK-raden, tryck FRÅGA, läs utkastet och tryck LÄGG IN UTKASTET I
+FRÅGA ASSISTENTEN-raden, tryck FRÅGA, läs utkastet och tryck LÄGG IN UTKASTET I
 SVARET — texten hamnar i svarsrutan där du kan ändra den och trycka Skicka.
 Det är förstavalet; den externa botten är alternativet när programmet är stängt.
 
@@ -98,7 +98,7 @@ Det är förstavalet; den externa botten är alternativet när programmet är st
 fattar beslut. Ber den om lov att göra något sådant, eller påstår att den gjort
 det, följer den inte regelverket — klistra in det på nytt.
 
-**Botten eller FRÅGA GROK?** Båda är rådgivande. FRÅGA GROK i Command Center
+**Botten eller KIM-assistenten?** Båda är rådgivande. ASSISTENT i Command Center
 känner automatiskt till det du tittar på och läser tillståndet via programmets
 egna kanaler — den är förstavalet när programmet är igång. Den externa botten
 är bra när programmet inte är öppet eller för friare samtal.

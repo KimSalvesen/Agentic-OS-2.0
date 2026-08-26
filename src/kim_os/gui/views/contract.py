@@ -59,7 +59,7 @@ class ChangeDialog(QDialog):
             box.addWidget(context_body)
 
         if helper is not None:
-            helper_label = QLabel("FRÅGA GROK (rådgivande — du bestämmer)")
+            helper_label = QLabel("FRÅGA ASSISTENTEN (rådgivande — du bestämmer)")
             helper_label.setObjectName("Dim")
             box.addWidget(helper_label)
             helper_row = QVBoxLayout()

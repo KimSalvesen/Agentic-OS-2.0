@@ -20,6 +20,9 @@ os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from PySide6.QtCore import QMimeData, QPoint, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QImage  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from kim_os.core import KimRuntime  # noqa: E402
@@ -177,6 +180,168 @@ class WindowAndNavigationTests(GuiTestBase):
         engines = window.services.engine_vms()
         self.assertEqual(3, len(engines))
         self.assertTrue(all(e.status in {"UNKNOWN", "UNAVAILABLE"} for e in engines))
+
+
+class AssistantExperienceTests(GuiTestBase):
+    def test_assistant_is_a_context_aware_dock(self):
+        window = self.make_window(self.make_services())
+        self.assertEqual("ASSISTENT", window.assistant_button.text())
+        self.assertFalse(window.assistant_dock.isVisible())
+        window.assistant_button.click()
+        self.pump(0.2)
+        self.assertTrue(window.assistant_dock.isVisible())
+        self.assertIn("hela systemet", window.assistant_panel.context_label.text())
+
+    def test_pasted_image_can_receive_numbered_marker(self):
+        window = self.make_window(self.make_services())
+        window._open_assistant()
+        self.pump(0.2)
+        panel = window.assistant_panel
+        image = QImage(480, 280, QImage.Format.Format_ARGB32)
+        image.fill(QColor("#d8dee8"))
+
+        received = []
+        panel.input.image_received.connect(
+            lambda pasted, name: received.append((pasted, name))
+        )
+        mime = QMimeData()
+        mime.setImageData(image)
+        panel.input.insertFromMimeData(mime)
+        self.assertEqual(1, len(received))
+        panel._accept_image(*received[0])
+        panel.mark.setChecked(True)
+        self.pump(0.2)
+        QTest.mouseClick(
+            panel.canvas,
+            Qt.MouseButton.LeftButton,
+            pos=QPoint(panel.canvas.width() // 2, panel.canvas.height() // 2),
+        )
+        self.pump(0.1)
+        markers = panel.canvas.marker_metadata()
+        self.assertEqual(1, len(markers))
+        self.assertEqual(1, markers[0]["number"])
+        self.assertAlmostEqual(50.0, markers[0]["x-percent"], delta=2.0)
+
+    def test_navigation_is_grouped_and_owner_inboxes_have_counts(self):
+        window = self.make_window(self.make_services())
+        self.assertGreater(window._nav_rows["overview"], 0)
+        self.assertEqual(4, len(window._nav_group_rows))
+        window._set_nav_count("decisions", 3)
+        window._set_nav_count("results", 2)
+        self.assertIn("(3)", window.nav.item(window._nav_rows["decisions"]).text())
+        self.assertIn("(2)", window.nav.item(window._nav_rows["results"]).text())
+
+    def test_long_answer_wraps_actions_without_horizontal_scroll(self):
+        from PySide6.QtWidgets import QFrame, QGridLayout
+
+        window = self.make_window(self.make_services())
+        window._open_assistant()
+        panel = window.assistant_panel
+        panel._run_id = "run-example"
+        panel._append_assistant(
+            "grok",
+            {
+                "answer": (
+                    "Körningen är blockerad efter att reparationsbudgeten tog slut. "
+                    "Detta är en lång förklaring med WP4-AC-01-och-WP4-AC-02 "
+                    "som fortfarande ska radbrytas inne i panelen. "
+                )
+                * 5,
+                "steps": [
+                    "Öppna beslutet och läs blockeringsorsaken.",
+                    "Begär en avgränsad ändring.",
+                    "Kontrollera resultatet efter omkörningen.",
+                ],
+                "suggested-actions": [
+                    "OPEN_DECISIONS",
+                    "OPEN_RESULTS",
+                    "OPEN_RUN",
+                ],
+            },
+        )
+        self.pump(0.3)
+
+        cards = panel.thread_host.findChildren(QFrame, "AssistantBotMessage")
+        self.assertTrue(cards)
+        response_grid = cards[-1].findChild(
+            QGridLayout, "AssistantResponseActions"
+        )
+        navigation_grid = cards[-1].findChild(
+            QGridLayout, "AssistantNavigationActions"
+        )
+        self.assertEqual(2, response_grid.columnCount())
+        self.assertEqual(2, navigation_grid.columnCount())
+        self.assertGreaterEqual(navigation_grid.rowCount(), 2)
+        self.assertEqual(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+            panel.scroll.horizontalScrollBarPolicy(),
+        )
+        self.assertEqual(0, panel.scroll.horizontalScrollBar().maximum())
+        self.assertGreaterEqual(window.assistant_dock.width(), 410)
+
+
+class WorkPackageExperienceTests(GuiTestBase):
+    def test_long_work_order_is_split_into_lead_and_checkpoints(self):
+        from kim_os.gui.views.runs import _split_work_package_goal
+
+        lead, checkpoints = _split_work_package_goal(
+            "Grinda ordern innan omkörning. (1) Bevisunderlaget finns. "
+            "(2) Alla sökvägar är tillåtna. (3) Kör verifieringen."
+        )
+        self.assertEqual("Grinda ordern innan omkörning.", lead)
+        self.assertEqual(("1", "Bevisunderlaget finns."), checkpoints[0])
+        self.assertEqual(3, len(checkpoints))
+
+    def test_wp_dialog_prioritizes_blocker_and_can_open_assistant(self):
+        from PySide6.QtWidgets import QLabel, QPushButton
+
+        from kim_os.gui.viewmodels import WorkPackageVM
+        from kim_os.gui.views.runs import WorkPackageDialog
+
+        window = self.make_window(self.make_services())
+        wp = WorkPackageVM(
+            wp_id="wp-run-018",
+            number="WP-018",
+            goal=(
+                "Grinda ordern innan omkörning. "
+                "(1) Bevisunderlaget finns. (2) Kör verifieringen."
+            ),
+            state="BLOCKED",
+            state_label="Blockerat",
+            symbol="⚠",
+            tone="waiting",
+            engine="codex",
+            engine_name="Codex",
+            repair_loops=3,
+            attempts=4,
+            blocker_reason="REPAIR_LOOP_BUDGET_EXHAUSTED",
+            blocker_label="Reparationsbudgeten är förbrukad",
+        )
+        dialog = WorkPackageDialog(window.view_run_detail, wp)
+        try:
+            self.assertEqual(
+                "WP-018", dialog.findChild(QLabel, "WorkPackageTitle").text()
+            )
+            self.assertEqual(
+                "Reparationsbudgeten är förbrukad",
+                dialog.findChild(QLabel, "WorkPackageBlocker").text(),
+            )
+            self.assertEqual(
+                2, len(dialog.findChildren(QLabel, "WorkPackageCheckpoint"))
+            )
+
+            ask = next(
+                button
+                for button in dialog.findChildren(QPushButton)
+                if button.text() == "FRÅGA ASSISTENTEN"
+            )
+            with mock.patch.object(window, "_open_assistant") as open_assistant:
+                ask.click()
+                open_assistant.assert_called_once()
+                self.assertIn("WP-018", open_assistant.call_args.args[0])
+        finally:
+            dialog.deleteLater()
+            self.pump(0.1)
 
 
 class ContractButtonFeedbackTests(GuiTestBase):

@@ -303,6 +303,22 @@ class CommandCenter:
                 continue
         raise KimOSError("Ingen motor är tillgänglig för frågehjälpen just nu.")
 
+    def _image_helper_adapter(self):
+        """Vision-capable advisory engine for owner-supplied local images."""
+
+        from ..engines.codex import CodexAdapter
+
+        try:
+            adapter = CodexAdapter(self.paths, self.repo_root, timeout_seconds=300)
+            if adapter.detect().status == "AVAILABLE" and adapter.supports_flag("--image"):
+                return "codex", adapter
+        except Exception:
+            pass
+        raise KimOSError(
+            "Bildfrågor kräver en tillgänglig Codex-motor med bildstöd. "
+            "Du kan fortfarande beskriva det du ser med text."
+        )
+
     def question_helper(
         self, run_id: str, questions_text: str, owner_message: str
     ) -> dict[str, Any]:
@@ -440,14 +456,93 @@ class CommandCenter:
         "type": "object",
         "additionalProperties": False,
         "required": ["answer"],
-        "properties": {"answer": {"type": "string"}},
+        "properties": {
+            "answer": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1400,
+            },
+            "steps": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 220,
+                },
+                "maxItems": 4,
+            },
+            "suggested-actions": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "OPEN_RUN",
+                        "OPEN_DECISIONS",
+                        "OPEN_RESULTS",
+                        "OPEN_ENGINES",
+                        "OPEN_SETTINGS",
+                    ],
+                },
+                "maxItems": 2,
+            },
+        },
     }
+
+    def _validated_assistant_attachments(
+        self, attachments: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]]:
+        """Validate local assistant images before exposing them to an engine."""
+
+        import hashlib
+
+        root = self.paths.assistant_attachments.resolve(strict=False)
+        validated: list[dict[str, Any]] = []
+        for item in attachments or []:
+            if not isinstance(item, dict) or item.get("type") != "image":
+                raise ValueError("Assistenten stöder bara bildbilagor.")
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError("Bildbilagan saknar en lokal sökväg.")
+            path = Path(raw_path).resolve(strict=False)
+            try:
+                path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError("Bildbilagan ligger utanför KIM OS lokala state.") from exc
+            if not path.is_file():
+                raise ValueError("Bildbilagan kunde inte hittas.")
+            if path.stat().st_size > 20 * 1024 * 1024:
+                raise ValueError("Bildbilagan är större än 20 MB.")
+            markers: list[dict[str, Any]] = []
+            for marker in item.get("markers", []) or []:
+                if not isinstance(marker, dict):
+                    continue
+                number = int(marker.get("number", len(markers) + 1))
+                x = float(marker.get("x-percent", 0.0))
+                y = float(marker.get("y-percent", 0.0))
+                markers.append(
+                    {
+                        "number": number,
+                        "x-percent": max(0.0, min(100.0, round(x, 2))),
+                        "y-percent": max(0.0, min(100.0, round(y, 2))),
+                    }
+                )
+            validated.append(
+                {
+                    "type": "image",
+                    "path": str(path),
+                    "source-name": str(item.get("source-name") or path.name),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "markers": markers,
+                }
+            )
+        return validated
 
     def ask_bot(
         self,
         run_id: str | None,
         conversation: list[dict[str, str]],
         message: str,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """The Command Center assistant: context-aware, advisory only.
 
@@ -458,6 +553,8 @@ class CommandCenter:
         if not text:
             raise ValueError("Skriv en fråga till hjälpen.")
         from ..util import hash_json, hash_text, new_id, utc_now
+
+        image_attachments = self._validated_assistant_attachments(attachments)
 
         context: dict[str, Any] = {}
         if run_id:
@@ -526,7 +623,11 @@ class CommandCenter:
                     for item in snapshot.decisions
                 ],
             }
-        engine_id, adapter = self._helper_adapter()
+        engine_id, adapter = (
+            self._image_helper_adapter()
+            if image_attachments
+            else self._helper_adapter()
+        )
         intent_id = "intent-owner-assistant"
         if run_id:
             try:
@@ -547,6 +648,8 @@ class CommandCenter:
             "conversation": conversation[-6:],
             "owner-message": text,
         }
+        if image_attachments:
+            package["attachments"] = image_attachments
         package["package-hash"] = hash_json(package)
         result = adapter.invoke(
             role="UNDERSTANDING",
@@ -567,7 +670,15 @@ class CommandCenter:
                 "CANCELLED arbetspaket är normalt ersatta av senare omplanerade "
                 "paket i samma körning; när verifieringen är PASS täcks deras "
                 "kriterier av de VERIFIED paketen — beskriv dem aldrig som "
-                "olevererade funktioner."
+                "olevererade funktioner. Om attachments finns är de lokala "
+                "bilder som ägaren uttryckligen har bifogat. Analysera bilden "
+                "och använd de numrerade markeringarnas positioner när du "
+                "förklarar, men anta inte att en markering i sig bevisar ett "
+                "fel. Svara skannbart och kort: börja med den direkta slutsatsen, "
+                "håll answer till högst tre korta stycken och lägg inga steg eller "
+                "steg-rubriker där. Lägg i stället högst fyra konkreta nästa steg "
+                "i steps. Välj högst två suggested-actions och bara sådana som "
+                "faktiskt hjälper ägaren vidare."
             ),
         )
         if not result.ok or not result.normalized:
@@ -582,7 +693,19 @@ class CommandCenter:
                         "kind": "OWNER_ASSISTANT",
                         "engine-id": engine_id,
                         "created-at": utc_now(),
-                        "owner-message-hash": hash_text(text),
+                        "owner-message-hash": (
+                            hash_json(
+                                {
+                                    "message": text,
+                                    "attachments": [
+                                        item["sha256"] for item in image_attachments
+                                    ],
+                                }
+                            )
+                            if image_attachments
+                            else hash_text(text)
+                        ),
+                        "attachment-count": len(image_attachments),
                     },
                 )
             except Exception:

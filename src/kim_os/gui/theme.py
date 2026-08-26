@@ -54,7 +54,7 @@ def tone_color(palette: dict[str, str], tone: str) -> str:
 def stylesheet(palette: dict[str, str]) -> str:
     p = palette
     return f"""
-QMainWindow, QWidget#Root {{ background: {p['bg']}; }}
+QMainWindow, QDialog, QWidget#Root {{ background: {p['bg']}; }}
 QWidget {{ color: {p['text']}; font-family: 'Segoe UI'; font-size: 10.5pt; }}
 QLabel {{ background: transparent; }}
 
@@ -63,6 +63,10 @@ QLabel#AppTitle {{ color: #ffffff; font-size: 12pt; font-weight: 700; letter-spa
 QLabel#AppSubtitle {{ color: #8fa0b8; font-size: 8pt; letter-spacing: 1px; }}
 QListWidget#Nav {{ background: transparent; border: none; color: #c7d1de; font-size: 10.5pt; outline: none; }}
 QListWidget#Nav::item {{ padding: 9px 14px; border-radius: 7px; margin: 2px 8px; }}
+QListWidget#Nav::item:disabled {{
+  color: {p['dim']}; background: transparent; padding: 13px 14px 3px 14px;
+  margin: 4px 8px 0 8px; font-size: 8pt; font-weight: 700;
+}}
 QListWidget#Nav::item:selected {{ background: {p['sidebar-active']}; color: #ffffff; }}
 QListWidget#Nav::item:hover {{ background: {p['sidebar-active']}; }}
 
@@ -72,6 +76,13 @@ QLabel#H1 {{ font-size: 15pt; font-weight: 650; }}
 QLabel#H2 {{ font-size: 12pt; font-weight: 600; }}
 QLabel#Dim {{ color: {p['dim']}; }}
 QLabel#Big {{ font-size: 20pt; font-weight: 700; }}
+QLabel#WorkingTitle {{ color: {p['accent']}; font-weight: 650; }}
+QLabel#WorkPackageTitle {{ font-size: 18pt; font-weight: 700; }}
+QLabel#WorkPackageBlocker {{ color: {p['waiting']}; font-weight: 650; }}
+QLabel#WorkPackageCheckpoint {{
+  background: {p['surface']}; border: 1px solid {p['border']};
+  border-radius: 7px; padding: 8px 10px;
+}}
 
 QFrame#Card {{ background: {p['card']}; border: 1px solid {p['border']}; border-radius: 10px; }}
 QFrame#Card[clickable="true"]:hover {{ background: {p['card-hover']}; }}
@@ -97,6 +108,42 @@ QPushButton#Danger:disabled {{ background: {p['surface']}; color: {p['idle']}; b
 QPushButton#Warn {{ background: transparent; color: {p['waiting']}; border: 1px solid {p['waiting']}; }}
 QPushButton#Warn:disabled {{ color: {p['idle']}; border: 1px solid {p['border']}; }}
 QPushButton#Ghost {{ background: transparent; border: 1px solid {p['border']}; }}
+QPushButton#Ghost:checked {{ background: {p['card-hover']}; border: 1px solid {p['accent']}; }}
+QPushButton#AssistantCompactAction {{ padding: 6px 8px; font-size: 8.5pt; }}
+
+QDockWidget#AssistantDock {{ color: {p['text']}; font-weight: 650; }}
+QDockWidget#AssistantDock::title {{
+  background: {p['surface']}; border-bottom: 1px solid {p['border']};
+  padding: 8px 10px; text-align: left;
+}}
+QLabel#AssistantTitle {{ color: {p['text']}; font-size: 12pt; font-weight: 700; }}
+QLabel#AssistantRole {{ color: {p['dim']}; font-size: 8pt; font-weight: 700; }}
+QLabel#AssistantStep {{
+  background: {p['surface']}; border: 1px solid {p['border']};
+  border-radius: 7px; padding: 7px 8px;
+}}
+QLabel#AssistantNotice {{
+  color: {p['dim']}; background: {p['surface']}; border: 1px solid {p['border']};
+  border-radius: 7px; padding: 7px;
+}}
+QFrame#AssistantBotMessage {{
+  background: {p['card']}; border: 1px solid {p['border']}; border-radius: 9px;
+}}
+QFrame#AssistantUserMessage {{
+  background: {p['card-hover']}; border: 1px solid {p['accent']}; border-radius: 9px;
+}}
+QFrame#AssistantErrorMessage {{
+  background: {p['card']}; border: 1px solid {p['error']}; border-radius: 9px;
+}}
+QFrame#AssistantThinkingMessage {{
+  background: {p['surface']}; border: 1px solid {p['border']}; border-radius: 9px;
+}}
+QFrame#AssistantAttachment {{
+  background: {p['surface']}; border: 1px solid {p['border']}; border-radius: 9px;
+}}
+QWidget#AnnotationCanvas {{
+  background: {p['input']}; border: 1px solid {p['border']}; border-radius: 7px;
+}}
 
 QPlainTextEdit, QLineEdit, QTextEdit {{
   background: {p['input']}; border: 1px solid {p['border']}; border-radius: 7px;

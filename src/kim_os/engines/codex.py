@@ -254,6 +254,49 @@ class CodexAdapter(EngineAdapter):
             working_dir = Path(workspace)
 
         command = [*self._command_prefix, "exec"]
+        image_paths: list[Path] = []
+        if not execution_role:
+            attachment_root = self.paths.assistant_attachments.resolve(strict=False)
+            for attachment in context_package.get("attachments", []) or []:
+                if not isinstance(attachment, dict) or attachment.get("type") != "image":
+                    continue
+                raw_path = attachment.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                image_path = Path(raw_path).resolve(strict=False)
+                try:
+                    image_path.relative_to(attachment_root)
+                except ValueError:
+                    return self._failure(
+                        role=role,
+                        invocation_id=invocation_id,
+                        context_id=context_id,
+                        code="ATTACHMENT_OUTSIDE_STATE_ROOT",
+                        failure_class="INPUT",
+                        message="Assistant image is outside the local attachment root",
+                        started_at=started_at,
+                    )
+                if not image_path.is_file():
+                    return self._failure(
+                        role=role,
+                        invocation_id=invocation_id,
+                        context_id=context_id,
+                        code="ATTACHMENT_MISSING",
+                        failure_class="INPUT",
+                        message=f"Assistant image is missing: {image_path.name}",
+                        started_at=started_at,
+                    )
+                image_paths.append(image_path)
+            if image_paths and not self.supports_flag("--image"):
+                return self._failure(
+                    role=role,
+                    invocation_id=invocation_id,
+                    context_id=context_id,
+                    code="IMAGE_INPUT_UNSUPPORTED",
+                    failure_class="CAPABILITY",
+                    message="The local Codex CLI does not support image input",
+                    started_at=started_at,
+                )
         if not execution_role and self.supports_flag("--ephemeral"):
             command.append("--ephemeral")
         if self.supports_flag("--sandbox"):
@@ -273,6 +316,8 @@ class CodexAdapter(EngineAdapter):
             command.append("--skip-git-repo-check")
         if self.supports_flag("--cd") or self.supports_flag("-C"):
             command.extend(["--cd", str(working_dir)])
+        for image_path in image_paths:
+            command.extend(["--image", str(image_path)])
         command.append("-")
 
         if execution_role:

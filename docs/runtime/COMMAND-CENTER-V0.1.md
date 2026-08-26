@@ -78,11 +78,31 @@ ren observability) samt `config/gui.json` (tema, ofarliga preferenser).
 ## Frågehjälpen (rådgivande AI)
 
 När ett kontrakt har avgörande frågor visar BEGÄR ÄNDRING-dialogen frågorna,
-förifyller en svarsmall per fråga, och erbjuder **FRÅGA GROK**: en rådgivande
+förifyller en svarsmall per fråga, och erbjuder **FRÅGA ASSISTENTEN**: en rådgivande
 hjälp (Grok, ärlig fallback till Claude) som förklarar frågan på svenska och
 föreslår ett svarsutkast. Hjälpen har ingen beslutsrätt — utkastet hamnar i
 ägarens redigerbara svarsfält, och varje konsultation bokförs i körningens
 invocations som `OWNER_QUESTION_HELPER`.
+
+## KIM-assistenten
+
+Knappen **ASSISTENT** öppnar en dockad panel till höger och låter ägaren behålla
+den aktuella körningen, rapporten eller beslutet synligt under samtalet. Panelen
+läser samma kanoniska system- och körningsstate som övriga Command Center och är
+fortsatt strikt rådgivande.
+
+- Frågefältet är flerradigt och accepterar vanlig inklistring. `Ctrl + Enter`
+  skickar.
+- Bilder kan väljas, dras in eller klistras in direkt från Urklipp.
+- **MARKERA** placerar upp till nio numrerade pekmarkeringar i bilden. En lokal,
+  markerad kopia sparas under KIM OS state och skickas enbart till den lokalt
+  tillgängliga Codex-motorns bildingång.
+- Svaren kan innehålla föreslagna steg och säkra navigeringsknappar. De kan
+  aldrig utföra authority-bärande åtgärder.
+- Panelen radbryter text och knappar utan horisontell skroll. Svar hålls till en
+  kort förklaring, högst fyra separata steg och högst två relevanta genvägar.
+- Feldialoger erbjuder **FRÅGA ASSISTENTEN** och förifyller endast den synliga,
+  ägarvänliga feltexten; tekniska detaljer skickas inte automatiskt.
 
 ## Stängning, krasch, omstart
 
