@@ -224,6 +224,28 @@ class DecisionAndSnapshotTests(unittest.TestCase):
         self.assertEqual({"CONTRACT_APPROVAL", "RESULT_TEST", "BLOCKED_RUN"}, kinds)
         self.assertEqual(3, len(decisions))
 
+    def test_blocked_run_with_active_runner_is_not_a_decision(self):
+        """A blocked run whose runner is replanning is already being handled:
+        showing the decision again invites double-acting (owner or autopilot)."""
+
+        raw = execution_run(
+            **{
+                "run-id": "run-exec-replanning",
+                "current-state": "BLOCKED",
+                "next-action": "REPLAN_BLOCKED",
+                "blocker": {
+                    "blocker-reason": "WORK_PACKAGES_BLOCKED_OR_FAILED",
+                    "resolution-condition": "OWNER_DECISION_REQUIRED",
+                },
+            }
+        )
+        active = vm.run_vm(raw, runner_active=True)
+        self.assertEqual([], vm.decisions_from_runs([active], now=NOW))
+        inactive = vm.run_vm(raw, runner_active=False)
+        decisions = vm.decisions_from_runs([inactive], now=NOW)
+        self.assertEqual(1, len(decisions))
+        self.assertEqual("BLOCKED_RUN", decisions[0].kind)
+
     def test_decisive_questions_surface_as_owner_decision_not_work(self):
         """UNDERSTANDING that finished with open decisive questions waits on
 

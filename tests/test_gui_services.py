@@ -1132,6 +1132,21 @@ class AutopilotServiceTests(ServicesTestBase):
         self.assertEqual("REPLANNED", record["action"])
         self.assertIn("at", record)
 
+    def test_autopilot_active_runner_reports_retry_later(self):
+        services = self.make_services()
+        self.with_helper({"guidance": "ok"})
+        raw = {"run-id": "run-a", "current-state": "BLOCKED", "blocker": {}}
+        with mock.patch.object(services.run_store, "get", return_value=raw), \
+                mock.patch.object(
+                    services.run_store, "get_contract", side_effect=KeyError("none")
+                ), mock.patch.object(
+                    CommandCenter,
+                    "replan_blocked_run",
+                    side_effect=RunnerAlreadyActive("pid 4711 arbetar redan"),
+                ):
+            outcome = services.autopilot_handle("run-a", "BLOCKED_RUN")
+        self.assertEqual("RETRY_LATER", outcome["action"])
+
     def test_autopilot_race_loss_reports_superseded(self):
         services = self.make_services()
         self.with_helper({"decision": "ACCEPT_RESULT", "change_text": ""})

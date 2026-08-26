@@ -1075,10 +1075,15 @@ class CommandCenter:
             raise ValueError(f"Okänd beslutstyp för autopiloten: {kind}")
         try:
             outcome = handler(run_id)
-        except (InvalidTransitionError, RunnerAlreadyActive) as exc:
+        except InvalidTransitionError as exc:
             # Someone else acted first (the owner, another window, a watcher):
             # the decision is gone, so there is nothing to retry or pause.
             outcome = {"action": "SUPERSEDED", "detail": str(exc)}
+        except RunnerAlreadyActive as exc:
+            # A runner is already working the run (e.g. a replan in progress).
+            # Back off instead of re-attempting every tick — tight loops here
+            # burned the whole intervention budget in under a minute.
+            outcome = {"action": "RETRY_LATER", "detail": str(exc)}
         except KimOSError as exc:
             # Engine trouble is transient — unavailable helper, failed
             # invocation, empty draft. The GUI retries after a delay instead

@@ -468,7 +468,13 @@ def decisions_from_runs(runs: list[RunVM], *, now: datetime | None = None) -> li
                     waiting_text=format_age(run.updated_at, now=now),
                 )
             )
-        elif run.state == "BLOCKED" and (run.blocker is None or run.blocker.needs_owner):
+        elif (
+            run.state == "BLOCKED"
+            and (run.blocker is None or run.blocker.needs_owner)
+            and not run.runner_active
+        ):
+            # A blocked run with an active runner is already being replanned;
+            # showing (or auto-answering) the decision again would double-act.
             items.append(
                 DecisionVM(
                     run_id=run.run_id,
