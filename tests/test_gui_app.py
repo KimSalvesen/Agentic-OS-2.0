@@ -824,6 +824,56 @@ class AutopilotGuiTests(GuiTestBase):
             self.pump(6, lambda: run_id in window._autopilot_paused),
             "run was never paused",
         )
+        self.assertEqual(float("inf"), window._autopilot_paused[run_id])
+        self.pump(0.3)
+        self.assertIn("pausad", window.autopilot_button.text())
+
+    def test_autopilot_retries_after_transient_failure(self):
+        services = self.make_services()
+        run_id = self.awaiting_result("gui-autopilot-retry")
+        services.set_autopilot(True)
+        calls: list[str] = []
+
+        def fake_handle(cc, rid, kind):
+            calls.append(kind)
+            action = "RETRY_LATER" if len(calls) == 1 else "RESULT_ACCEPTED"
+            return {"run-id": rid, "kind": kind, "action": action}
+
+        patcher = mock.patch.object(CommandCenter, "autopilot_handle", fake_handle)
+        patcher.start()
+        self._patches.append(patcher)
+        window = self.make_window(services)
+        self.assertTrue(self.pump(6, lambda: len(calls) == 1), "never dispatched")
+        self.pump(0.3)
+        until = window._autopilot_paused.get(run_id)
+        self.assertIsNotNone(until, "transient failure did not schedule a retry")
+        self.assertNotEqual(float("inf"), until)
+        # A transient pause never marks the button as paused-for-owner.
+        self.assertNotIn("pausad", window.autopilot_button.text())
+        window._autopilot_paused[run_id] = 0.0  # pretend the delay elapsed
+        self.assertTrue(
+            self.pump(6, lambda: len(calls) >= 2), "retry never happened"
+        )
+
+    def test_autopilot_unexpected_error_pauses_visibly(self):
+        services = self.make_services()
+        run_id = self.awaiting_result("gui-autopilot-error")
+        services.set_autopilot(True)
+
+        def fake_handle(cc, rid, kind):
+            raise RuntimeError("oväntat fel")
+
+        patcher = mock.patch.object(CommandCenter, "autopilot_handle", fake_handle)
+        patcher.start()
+        self._patches.append(patcher)
+        window = self.make_window(services)
+        self.assertTrue(
+            self.pump(
+                6, lambda: window._autopilot_paused.get(run_id) == float("inf")
+            ),
+            "error did not pause the run",
+        )
+        self.assertIn("pausad", window.autopilot_button.text())
 
 
 if __name__ == "__main__":

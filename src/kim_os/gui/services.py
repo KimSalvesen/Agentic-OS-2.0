@@ -22,7 +22,7 @@ from ..exec_runner import is_runner_active, read_runner_status
 from ..execution import ExecutionRuntime
 from ..state import RuntimePaths
 from ..stores import FileReceiptStore, FileRunStore
-from ..errors import KimOSError, RecordIntegrityError
+from ..errors import InvalidTransitionError, KimOSError, RecordIntegrityError
 from ..events import EventLedger
 from ..settings import SettingsStore
 from ..util import read_json
@@ -1063,13 +1063,24 @@ class CommandCenter:
             return {"run-id": run_id, "kind": kind, "action": "LIMIT_REACHED"}
         self._autopilot_counts[run_id] = count + 1
         if kind == "CONTRACT_APPROVAL":
-            outcome = self._autopilot_contract(run_id)
+            handler = self._autopilot_contract
         elif kind == "RESULT_TEST":
-            outcome = self._autopilot_result(run_id)
+            handler = self._autopilot_result
         elif kind == "BLOCKED_RUN":
-            outcome = self._autopilot_blocked(run_id)
+            handler = self._autopilot_blocked
         else:
             raise ValueError(f"Okänd beslutstyp för autopiloten: {kind}")
+        try:
+            outcome = handler(run_id)
+        except (InvalidTransitionError, RunnerAlreadyActive) as exc:
+            # Someone else acted first (the owner, another window, a watcher):
+            # the decision is gone, so there is nothing to retry or pause.
+            outcome = {"action": "SUPERSEDED", "detail": str(exc)}
+        except KimOSError as exc:
+            # Engine trouble is transient — unavailable helper, failed
+            # invocation, empty draft. The GUI retries after a delay instead
+            # of muting the run; the intervention budget bounds the retries.
+            outcome = {"action": "RETRY_LATER", "detail": str(exc)}
         outcome["run-id"] = run_id
         outcome["kind"] = kind
         return outcome

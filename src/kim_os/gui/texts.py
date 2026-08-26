@@ -216,7 +216,14 @@ AUTOPILOT_ACTION_LABELS = {
     "RESULT_CHANGE_REQUESTED": "Autopiloten begärde ändring av resultatet.",
     "REPLANNED": "Autopiloten begärde omplanering av den blockerade körningen.",
     "LIMIT_REACHED": "Autopilotens gräns är nådd — körningen väntar på dig.",
+    "RETRY_LATER": "Autopiloten fick ett tillfälligt fel — försöker igen om några minuter.",
+    "SUPERSEDED": "Beslutet hann redan hanteras på annat håll.",
 }
+AUTOPILOT_PAUSED_TOOLTIP = (
+    "Autopiloten har pausat en eller flera körningar efter fel som kräver dig. "
+    "Öppna Väntande beslut för att hantera dem, eller slå av och på autopiloten "
+    "för att ge nya försök."
+)
 
 NOT_AUTHORIZED = "EJ BEHÖRIGT"
 NO_PENDING_DECISIONS = "Inga beslut väntar på dig."

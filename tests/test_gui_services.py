@@ -993,12 +993,12 @@ class AutopilotServiceTests(ServicesTestBase):
             "PLANNED", services.run_store.get(run_id)["current-state"]
         )
 
-    def test_autopilot_result_change_without_text_fails_visibly(self):
+    def test_autopilot_result_change_without_text_retries_later(self):
         services = self.make_services()
         _, run_id, _ = self.awaiting_result_run("autopilot-empty")
         self.with_helper({"decision": "REQUEST_CHANGE", "change_text": "  "})
-        with self.assertRaises(Exception):
-            services.autopilot_handle(run_id, "RESULT_TEST")
+        outcome = services.autopilot_handle(run_id, "RESULT_TEST")
+        self.assertEqual("RETRY_LATER", outcome["action"])
         self.assertEqual(
             "AWAITING_OWNER_RESULT_TEST",
             services.run_store.get(run_id)["current-state"],
@@ -1094,6 +1094,45 @@ class AutopilotServiceTests(ServicesTestBase):
         services = self.make_services()
         with self.assertRaises(ValueError):
             services.autopilot_handle("run-x", "SOMETHING_ELSE")
+
+    def test_autopilot_engine_trouble_reports_retry_later(self):
+        from kim_os.errors import KimOSError
+
+        services = self.make_services()
+        patcher = mock.patch.object(
+            CommandCenter,
+            "_helper_adapter",
+            side_effect=KimOSError("Ingen motor är tillgänglig just nu."),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        raw = {"run-id": "run-t", "current-state": "BLOCKED", "blocker": {}}
+        with mock.patch.object(services.run_store, "get", return_value=raw), \
+                mock.patch.object(
+                    services.run_store, "get_contract", side_effect=KeyError("none")
+                ):
+            outcome = services.autopilot_handle("run-t", "BLOCKED_RUN")
+        self.assertEqual("RETRY_LATER", outcome["action"])
+        self.assertIn("Ingen motor", outcome["detail"])
+
+    def test_autopilot_race_loss_reports_superseded(self):
+        services = self.make_services()
+        self.with_helper({"decision": "ACCEPT_RESULT", "change_text": ""})
+        with mock.patch.object(
+            CommandCenter,
+            "owner_result_decision",
+            side_effect=InvalidTransitionError(
+                "Owner result decision requires AWAITING_OWNER_RESULT_TEST"
+            ),
+        ), mock.patch.object(
+            services.run_store, "get", return_value={"run-id": "run-s"}
+        ), mock.patch.object(
+            services.run_store, "get_contract", side_effect=KeyError("none")
+        ), mock.patch.object(
+            services.receipt_store, "latest", side_effect=KeyError("none")
+        ):
+            outcome = services.autopilot_handle("run-s", "RESULT_TEST")
+        self.assertEqual("SUPERSEDED", outcome["action"])
 
 
 if __name__ == "__main__":

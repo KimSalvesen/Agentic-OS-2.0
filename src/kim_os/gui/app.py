@@ -9,6 +9,7 @@ the canonical stores carry the truth.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,7 @@ from .views.runs import RunDetailView, RunsView
 from .views.assistant import AssistantPanel
 
 POLL_INTERVAL_MS = 2000
+AUTOPILOT_RETRY_SECONDS = 180
 
 
 class MainWindow(QMainWindow):
@@ -130,7 +132,9 @@ class MainWindow(QMainWindow):
         self.view_title.setObjectName("ViewTitle")
         self.system_chip = StatusChip("", "idle", self.palette_map)
         self._autopilot_busy = False
-        self._autopilot_paused: set[str] = set()
+        # run-id -> monotonic time when the autopilot may try again;
+        # float("inf") means paused until the owner intervenes.
+        self._autopilot_paused: dict[str, float] = {}
         self.autopilot_button = QPushButton(texts.AUTOPILOT_OFF)
         self.autopilot_button.setObjectName("Ghost")
         self.autopilot_button.setCheckable(True)
@@ -391,9 +395,18 @@ class MainWindow(QMainWindow):
 
     def _sync_autopilot_button(self, enabled: bool) -> None:
         self.autopilot_button.setChecked(enabled)
-        self.autopilot_button.setText(
-            texts.AUTOPILOT_ON if enabled else texts.AUTOPILOT_OFF
+        stuck = sum(
+            1 for until in self._autopilot_paused.values() if until == float("inf")
         )
+        if enabled and stuck:
+            plural = "pausade" if stuck != 1 else "pausad"
+            self.autopilot_button.setText(f"{texts.AUTOPILOT_ON} ({stuck} {plural})")
+            self.autopilot_button.setToolTip(texts.AUTOPILOT_PAUSED_TOOLTIP)
+        else:
+            self.autopilot_button.setText(
+                texts.AUTOPILOT_ON if enabled else texts.AUTOPILOT_OFF
+            )
+            self.autopilot_button.setToolTip("")
 
     def _toggle_autopilot(self) -> None:
         try:
@@ -431,9 +444,14 @@ class MainWindow(QMainWindow):
         self._sync_autopilot_button(enabled)
         if not enabled or self._autopilot_busy:
             return
+        now = time.monotonic()
         for decision in snapshot.decisions:
-            if decision.run_id in self._autopilot_paused:
-                continue
+            until = self._autopilot_paused.get(decision.run_id)
+            if until is not None:
+                if now < until:
+                    continue
+                # Transient pause elapsed: try again.
+                self._autopilot_paused.pop(decision.run_id, None)
             self._autopilot_dispatch(decision.run_id, decision.kind)
             break
 
@@ -449,17 +467,27 @@ class MainWindow(QMainWindow):
         self._autopilot_busy = False
         action = str(outcome.get("action", ""))
         run_id = str(outcome.get("run-id", ""))
-        if action == "LIMIT_REACHED" and run_id:
-            self._autopilot_paused.add(run_id)
+        if run_id:
+            if action == "LIMIT_REACHED":
+                self._autopilot_paused[run_id] = float("inf")
+            elif action == "RETRY_LATER":
+                self._autopilot_paused[run_id] = (
+                    time.monotonic() + AUTOPILOT_RETRY_SECONDS
+                )
+            elif action not in {"SUPERSEDED"}:
+                # A real decision went through; forget any old pause.
+                self._autopilot_paused.pop(run_id, None)
         self.toast(
             texts.AUTOPILOT_ACTION_LABELS.get(action, f"Autopiloten: {action}")
         )
         self.refresh_now()
 
     def _autopilot_failed(self, run_id: str, message: str) -> None:
-        # No modal dialogs from the autopilot loop: pause the run and move on.
+        # Unexpected failure: no modal dialogs from the autopilot loop — pause
+        # the run until the owner intervenes, and say so on the button.
         self._autopilot_busy = False
-        self._autopilot_paused.add(run_id)
+        self._autopilot_paused[run_id] = float("inf")
+        self._sync_autopilot_button(True)
         self.toast(f"Autopiloten pausades för en körning: {message}")
 
     # -------------------------------------------------------------- assistant
