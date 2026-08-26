@@ -69,6 +69,8 @@ class CommandCenter:
         }
         self._engine_errors: dict[str, str] = {}
         self._probing = False
+        # Autopilot intervention budget per run (this GUI process only).
+        self._autopilot_counts: dict[str, int] = {}
 
     # ------------------------------------------------------------------ setup
 
@@ -947,6 +949,239 @@ class CommandCenter:
             close_fds=True,
         )
         return process.pid
+
+    # --------------------------------------------------------------- autopilot
+    #
+    # Prototype blow-through mode: an advisory engine answers the owner's part
+    # of every pending decision so runs never stop and wait. The engine's
+    # answer is authoritative for the flow but is always logged with the
+    # AUTOPILOT actor label — never as the owner — and every safety boundary
+    # (no push, no deploy, no live CAD/CAM write) is untouched.
+
+    AUTOPILOT_LIMIT = 5
+
+    AUTOPILOT_ANSWER_SCHEMA: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["answers_text"],
+        "properties": {"answers_text": {"type": "string"}},
+    }
+
+    AUTOPILOT_RESULT_SCHEMA: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["decision", "change_text"],
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["ACCEPT_RESULT", "REQUEST_CHANGE"],
+            },
+            "change_text": {"type": "string"},
+        },
+    }
+
+    AUTOPILOT_REPLAN_SCHEMA: dict[str, Any] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["guidance"],
+        "properties": {"guidance": {"type": "string"}},
+    }
+
+    _AUTOPILOT_PREAMBLE = (
+        "Du är AUTOPILOT i KIM OS prototyp-läge. Ägaren har uttryckligen valt "
+        "att du svarar i ägarens ställe så att körningen inte stannar; ditt "
+        "svar blir styrande för flödet och loggas som AUTOPILOT, aldrig som "
+        "ägaren. Svara så gott du kan utifrån kontraktets mål och omfattning, "
+        "utan följdfrågor. "
+    )
+
+    def autopilot_enabled(self) -> bool:
+        return self.settings.load().get("autopilot") is True
+
+    def set_autopilot(self, enabled: bool) -> dict[str, Any]:
+        updated = self.settings.update({"autopilot": bool(enabled)})
+        if enabled:
+            # Switching on grants a fresh intervention budget per run.
+            self._autopilot_counts.clear()
+        return updated
+
+    def autopilot_handle(self, run_id: str, kind: str) -> dict[str, Any]:
+        """One autopilot intervention on a pending owner decision.
+
+        kind is the DecisionVM kind (CONTRACT_APPROVAL | RESULT_TEST |
+        BLOCKED_RUN). Returns what was done; LIMIT_REACHED means the run has
+        used its autopilot budget and now waits for the real owner."""
+
+        count = self._autopilot_counts.get(run_id, 0)
+        if count >= self.AUTOPILOT_LIMIT:
+            return {"run-id": run_id, "kind": kind, "action": "LIMIT_REACHED"}
+        self._autopilot_counts[run_id] = count + 1
+        if kind == "CONTRACT_APPROVAL":
+            outcome = self._autopilot_contract(run_id)
+        elif kind == "RESULT_TEST":
+            outcome = self._autopilot_result(run_id)
+        elif kind == "BLOCKED_RUN":
+            outcome = self._autopilot_blocked(run_id)
+        else:
+            raise ValueError(f"Okänd beslutstyp för autopiloten: {kind}")
+        outcome["run-id"] = run_id
+        outcome["kind"] = kind
+        return outcome
+
+    def _autopilot_contract(self, run_id: str) -> dict[str, Any]:
+        from ..contracts import blocking_questions
+
+        contract = self.run_store.get_contract(run_id)
+        payload = contract.get("payload", {})
+        blocking = blocking_questions(payload)
+        if not blocking:
+            outcome = self.approve_and_run(run_id, "AUTOPILOT")
+            return {
+                "action": "APPROVED",
+                "engine-id": None,
+                "execution-run-id": outcome.get("execution-run-id"),
+            }
+        lines = []
+        for question in blocking:
+            qid = question.get("question_id", "?")
+            lines.append(f"{qid}: {question.get('question', '')}")
+        questions_text = "\n\n".join(lines)
+        engine_id, normalized = self._autopilot_invoke(
+            run_id,
+            purpose="AUTOPILOT_CONTRACT_ANSWERS",
+            extra={"decisive-questions": questions_text},
+            schema=self.AUTOPILOT_ANSWER_SCHEMA,
+            instruction=(
+                self._AUTOPILOT_PREAMBLE
+                + "Fältet decisive-questions innehåller kontraktets blockerande "
+                "frågor. answers_text: skriv ägarens svar på varje fråga, en "
+                "rad per fråga i formatet 'Svar på <id>: ...', med konkreta "
+                "val som låter arbetet fortsätta."
+            ),
+        )
+        text = str(normalized.get("answers_text", "")).strip()
+        if not text:
+            raise KimOSError("Autopiloten fick inget svarsutkast på frågorna.")
+        self.request_contract_change(run_id, f"AUTOPILOT ({engine_id})", text)
+        return {"action": "ANSWERED_QUESTIONS", "engine-id": engine_id, "detail": text}
+
+    def _autopilot_result(self, run_id: str) -> dict[str, Any]:
+        verification = ""
+        try:
+            receipt = self.receipt_store.latest(run_id)
+            verification = str((receipt or {}).get("verification-result", ""))
+        except Exception:
+            pass
+        engine_id, normalized = self._autopilot_invoke(
+            run_id,
+            purpose="AUTOPILOT_RESULT_DECISION",
+            extra={"verification-result": verification},
+            schema=self.AUTOPILOT_RESULT_SCHEMA,
+            instruction=(
+                self._AUTOPILOT_PREAMBLE
+                + "Körningen väntar på ägarens resultattest (fältet "
+                "verification-result visar den oberoende verifieringen). "
+                "decision: ACCEPT_RESULT om verifieringen passerat och inget "
+                "i underlaget talar emot; annars REQUEST_CHANGE med en kort, "
+                "konkret change_text. change_text lämnas tom vid ACCEPT_RESULT."
+            ),
+        )
+        actor = f"AUTOPILOT ({engine_id})"
+        if normalized.get("decision") == "ACCEPT_RESULT":
+            self.owner_result_decision(run_id, actor, "ACCEPT_RESULT")
+            return {"action": "RESULT_ACCEPTED", "engine-id": engine_id}
+        text = str(normalized.get("change_text", "")).strip()
+        if not text:
+            raise KimOSError("Autopiloten begärde ändring utan ändringstext.")
+        self.request_result_change(run_id, actor, text)
+        return {
+            "action": "RESULT_CHANGE_REQUESTED",
+            "engine-id": engine_id,
+            "detail": text,
+        }
+
+    def _autopilot_blocked(self, run_id: str) -> dict[str, Any]:
+        raw_run: dict[str, Any] = {}
+        try:
+            raw_run = self.run_store.get(run_id)
+        except Exception:
+            pass
+        blocker = raw_run.get("blocker") or {}
+        engine_id, normalized = self._autopilot_invoke(
+            run_id,
+            purpose="AUTOPILOT_REPLAN_GUIDANCE",
+            extra={"blocker": blocker, "run-state": raw_run.get("current-state")},
+            schema=self.AUTOPILOT_REPLAN_SCHEMA,
+            instruction=(
+                self._AUTOPILOT_PREAMBLE
+                + "Körningen är blockerad (fältet blocker beskriver varför). "
+                "guidance: kort, konkret vägledning till omplaneringen — vad "
+                "som gick fel och vad som bör justeras för att komma vidare."
+            ),
+        )
+        guidance = str(normalized.get("guidance", "")).strip()
+        self.replan_blocked_run(run_id, f"AUTOPILOT ({engine_id})", guidance)
+        return {"action": "REPLANNED", "engine-id": engine_id, "detail": guidance}
+
+    def _autopilot_invoke(
+        self,
+        run_id: str,
+        *,
+        purpose: str,
+        extra: dict[str, Any],
+        schema: dict[str, Any],
+        instruction: str,
+    ) -> tuple[str, dict[str, Any]]:
+        raw_run: dict[str, Any] = {}
+        try:
+            raw_run = self.run_store.get(run_id)
+        except Exception:
+            pass
+        payload: dict[str, Any] = {}
+        try:
+            contract = self.run_store.get_contract(run_id)
+            payload = contract.get("payload", {})
+        except Exception:
+            pass
+        engine_id, adapter = self._helper_adapter()
+        from ..util import hash_json, new_id, utc_now
+
+        package = {
+            "context-package-id": new_id("ctx"),
+            "context-role": "UNDERSTANDING",
+            "purpose": purpose,
+            "run-id": run_id,
+            "intent-id": raw_run.get("intent-id"),
+            "project-name": raw_run.get("project-name") or vm.project_name_of(raw_run),
+            "contract-goal": payload.get("goal", ""),
+            "contract-scope": list(payload.get("scope", []))[:12],
+            **extra,
+        }
+        package["package-hash"] = hash_json(package)
+        result = adapter.invoke(
+            role="UNDERSTANDING",
+            context_package=package,
+            output_schema=schema,
+            instruction=instruction,
+        )
+        if not result.ok or not result.normalized:
+            failure = (result.failure or {}).get("failure-code", "ENGINE_FAILURE")
+            raise KimOSError(f"Autopiloten kunde inte få ett svar ({failure}).")
+        record = {
+            "invocation-id": result.invocation_id or new_id("inv"),
+            "kind": "AUTOPILOT_DECISION",
+            "engine-id": engine_id,
+            "purpose": purpose,
+            "created-at": utc_now(),
+        }
+        try:
+            self.run_store.save_invocation(run_id, record)
+        except Exception:
+            pass  # bookkeeping must never block the decision itself
+        return engine_id, result.normalized
 
     # ------------------------------------------------- archive and removal
 

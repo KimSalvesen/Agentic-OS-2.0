@@ -885,5 +885,191 @@ class ApproveFlowTests(ServicesTestBase):
         self.assertEqual("project.execute.v1", run["skill-id"])
 
 
+class _AutopilotHelper:
+    """Scripted advisory engine standing in for Grok/Claude in autopilot tests."""
+
+    def __init__(self, normalized):
+        self.normalized = normalized
+        self.calls: list[dict] = []
+
+    def invoke(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.calls.append(kwargs)
+        return SimpleNamespace(
+            ok=True,
+            normalized=dict(self.normalized),
+            invocation_id="inv-autopilot",
+            failure=None,
+        )
+
+
+class AutopilotServiceTests(ServicesTestBase):
+    def with_helper(self, normalized):
+        helper = _AutopilotHelper(normalized)
+        patcher = mock.patch.object(
+            CommandCenter, "_helper_adapter", lambda cc: ("fake", helper)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return helper
+
+    def awaiting_approval_run(self, services, name):
+        target = self.base / "workspaces" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        return contract["run-id"]
+
+    def test_autopilot_setting_defaults_off_and_roundtrips(self):
+        services = self.make_services()
+        self.assertFalse(services.autopilot_enabled())
+        services.set_autopilot(True)
+        self.assertTrue(services.autopilot_enabled())
+        services.set_autopilot(False)
+        self.assertFalse(services.autopilot_enabled())
+        with self.assertRaises(ValueError):
+            services.update_settings({"autopilot": "yes"})
+
+    def test_autopilot_accepts_verified_result(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("autopilot-accept")
+        helper = self.with_helper({"decision": "ACCEPT_RESULT", "change_text": ""})
+        outcome = services.autopilot_handle(run_id, "RESULT_TEST")
+        self.assertEqual("RESULT_ACCEPTED", outcome["action"])
+        self.assertEqual("fake", outcome["engine-id"])
+        self.assertEqual(
+            "COMPLETE", services.run_store.get(run_id)["current-state"]
+        )
+        self.assertEqual(1, len(helper.calls))
+        # The decision is logged as AUTOPILOT, never as the owner.
+        events = services.ledger.read(run_id)
+        decision_events = [
+            e for e in events if e["event-type"] == "EXPERIMENTAL.OWNER_RESULT_DECISION"
+        ]
+        self.assertEqual(
+            "AUTOPILOT (fake)", decision_events[-1]["payload"]["actor-label"]
+        )
+
+    def test_autopilot_requests_result_change_with_engine_text(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("autopilot-change")
+        self.with_helper({"decision": "REQUEST_CHANGE", "change_text": "Justera X."})
+        with mock.patch.object(
+            CommandCenter, "_spawn_runner_locked", lambda cc, rid: 4700
+        ):
+            outcome = services.autopilot_handle(run_id, "RESULT_TEST")
+        self.assertEqual("RESULT_CHANGE_REQUESTED", outcome["action"])
+        self.assertEqual(
+            "PLANNED", services.run_store.get(run_id)["current-state"]
+        )
+
+    def test_autopilot_result_change_without_text_fails_visibly(self):
+        services = self.make_services()
+        _, run_id, _ = self.awaiting_result_run("autopilot-empty")
+        self.with_helper({"decision": "REQUEST_CHANGE", "change_text": "  "})
+        with self.assertRaises(Exception):
+            services.autopilot_handle(run_id, "RESULT_TEST")
+        self.assertEqual(
+            "AWAITING_OWNER_RESULT_TEST",
+            services.run_store.get(run_id)["current-state"],
+        )
+
+    def test_autopilot_approves_contract_without_blocking_questions(self):
+        services = self.make_services()
+        run_id = self.awaiting_approval_run(services, "autopilot-approve")
+        self.with_helper({"answers_text": "aldrig anropad"})
+        outcome = services.autopilot_handle(run_id, "CONTRACT_APPROVAL")
+        self.assertEqual("APPROVED", outcome["action"])
+        self.assertNotEqual(
+            "AWAITING_OWNER_APPROVAL",
+            services.run_store.get(run_id)["current-state"],
+        )
+
+    def test_autopilot_answers_blocking_questions_via_change_request(self):
+        services = self.make_services()
+        run_id = self.awaiting_approval_run(services, "autopilot-questions")
+        helper = self.with_helper({"answers_text": "Svar på Q-1: alternativ A."})
+        payload = {
+            "goal": "Mål",
+            "scope": [],
+            "decisive_questions": [
+                {
+                    "question_id": "Q-1",
+                    "question": "Vilket alternativ?",
+                    "blocking": True,
+                }
+            ],
+        }
+        with mock.patch.object(
+            services.run_store, "get_contract", return_value={"payload": payload}
+        ), mock.patch.object(
+            CommandCenter, "request_contract_change"
+        ) as request_change:
+            outcome = services.autopilot_handle(run_id, "CONTRACT_APPROVAL")
+        self.assertEqual("ANSWERED_QUESTIONS", outcome["action"])
+        request_change.assert_called_once()
+        args = request_change.call_args.args
+        self.assertEqual(run_id, args[0])
+        self.assertEqual("AUTOPILOT (fake)", args[1])
+        self.assertIn("Svar på Q-1", args[2])
+        self.assertIn(
+            "Q-1", helper.calls[0]["context_package"]["decisive-questions"]
+        )
+
+    def test_autopilot_replans_blocked_run_with_guidance(self):
+        services = self.make_services()
+        self.with_helper({"guidance": "Sänk ambitionen i WP-2."})
+        raw = {"run-id": "run-x", "current-state": "BLOCKED", "blocker": {"reason": "X"}}
+        with mock.patch.object(
+            services.run_store, "get", return_value=raw
+        ), mock.patch.object(
+            services.run_store, "get_contract", side_effect=KeyError("none")
+        ), mock.patch.object(
+            CommandCenter, "replan_blocked_run"
+        ) as replan:
+            outcome = services.autopilot_handle("run-x", "BLOCKED_RUN")
+        self.assertEqual("REPLANNED", outcome["action"])
+        replan.assert_called_once_with(
+            "run-x", "AUTOPILOT (fake)", "Sänk ambitionen i WP-2."
+        )
+
+    def test_autopilot_budget_limits_interventions_per_run(self):
+        services = self.make_services()
+        helper = self.with_helper({"guidance": "ok"})
+        raw = {"run-id": "run-b", "current-state": "BLOCKED", "blocker": {}}
+        patches = (
+            mock.patch.object(services.run_store, "get", return_value=raw),
+            mock.patch.object(
+                services.run_store, "get_contract", side_effect=KeyError("none")
+            ),
+            mock.patch.object(CommandCenter, "replan_blocked_run"),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for _ in range(CommandCenter.AUTOPILOT_LIMIT):
+            self.assertEqual(
+                "REPLANNED", services.autopilot_handle("run-b", "BLOCKED_RUN")["action"]
+            )
+        outcome = services.autopilot_handle("run-b", "BLOCKED_RUN")
+        self.assertEqual("LIMIT_REACHED", outcome["action"])
+        self.assertEqual(CommandCenter.AUTOPILOT_LIMIT, len(helper.calls))
+        # Switching autopilot on again grants a fresh budget.
+        services.set_autopilot(True)
+        self.assertEqual(
+            "REPLANNED", services.autopilot_handle("run-b", "BLOCKED_RUN")["action"]
+        )
+
+    def test_autopilot_unknown_kind_is_rejected(self):
+        services = self.make_services()
+        with self.assertRaises(ValueError):
+            services.autopilot_handle("run-x", "SOMETHING_ELSE")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,25 @@ APPROVAL_DISCLOSURE_BOOTSTRAP_ONLY = (
     "Autonom exekvering är avstängd i Inställningar."
 )
 
+AUTOPILOT_ON = "AUTOPILOT: PÅ"
+AUTOPILOT_OFF = "AUTOPILOT: AV"
+AUTOPILOT_DISCLOSURE = (
+    "AUTOPILOT är ett prototyp-läge: en AI svarar i ditt ställe på alla "
+    "väntande beslut — kontraktsgodkännanden, avgörande frågor, resultattest "
+    "och blockeringar — så att körningarna inte stannar. Varje svar loggas "
+    "som AUTOPILOT, aldrig som du, och efter "
+    "5 ingripanden per körning väntar körningen på dig igen. Push, deploy och "
+    "CAD/CAM-write förblir spärrade. Slå på?"
+)
+AUTOPILOT_ACTION_LABELS = {
+    "APPROVED": "Autopiloten godkände kontraktet.",
+    "ANSWERED_QUESTIONS": "Autopiloten besvarade kontraktets frågor.",
+    "RESULT_ACCEPTED": "Autopiloten accepterade resultatet.",
+    "RESULT_CHANGE_REQUESTED": "Autopiloten begärde ändring av resultatet.",
+    "REPLANNED": "Autopiloten begärde omplanering av den blockerade körningen.",
+    "LIMIT_REACHED": "Autopilotens gräns är nådd — körningen väntar på dig.",
+}
+
 NOT_AUTHORIZED = "EJ BEHÖRIGT"
 NO_PENDING_DECISIONS = "Inga beslut väntar på dig."
 NO_ACTIVE_RUNS = "Inga aktiva körningar."

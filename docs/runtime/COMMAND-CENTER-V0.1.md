@@ -84,6 +84,26 @@ föreslår ett svarsutkast. Hjälpen har ingen beslutsrätt — utkastet hamnar 
 ägarens redigerbara svarsfält, och varje konsultation bokförs i körningens
 invocations som `OWNER_QUESTION_HELPER`.
 
+## Autopilot (prototyp-läge)
+
+Knappen **AUTOPILOT** i topplisten (och kryssrutan i Inställningar) slår på ett
+globalt prototyp-läge: en AI (Grok, ärlig fallback till Claude) svarar i ägarens
+ställe på alla väntande beslut så att körningar blåser igenom utan att stanna.
+
+- Kontrakt utan blockerande frågor godkänns automatiskt (GODKÄNN OCH KÖR).
+- Blockerande frågor besvaras av AI:n och skickas som BEGÄR ÄNDRING.
+- Resultattest avgörs av AI:n: ACCEPTERA RESULTAT eller BEGÄR ÄNDRING med
+  färdig ändringstext.
+- Blockerade körningar får AI-vägledning och PLANERA OM OCH FORTSÄTT.
+
+Spårbarhet och gränser: varje ingripande loggas med aktör `AUTOPILOT (<motor>)`
+— aldrig som ägaren — och konsultationen bokförs som `AUTOPILOT_DECISION` i
+körningens invocations. Efter 5 ingripanden per körning pausar autopiloten den
+körningen och väntar på riktig ägare (skydd mot AI↔AI-loopar). Påslag kräver
+en bekräftelsedialog som beskriver exakt vad läget omfattar.
+Säkerhetsgränserna (ingen push, deploy, externa konton eller CAD/CAM-write)
+påverkas aldrig av autopiloten.
+
 ## KIM-assistenten
 
 Knappen **ASSISTENT** öppnar en dockad panel till höger och låter ägaren behålla

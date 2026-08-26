@@ -129,12 +129,19 @@ class MainWindow(QMainWindow):
         self.view_title = QLabel("Översikt")
         self.view_title.setObjectName("ViewTitle")
         self.system_chip = StatusChip("", "idle", self.palette_map)
+        self._autopilot_busy = False
+        self._autopilot_paused: set[str] = set()
+        self.autopilot_button = QPushButton(texts.AUTOPILOT_OFF)
+        self.autopilot_button.setObjectName("Ghost")
+        self.autopilot_button.setCheckable(True)
+        self.autopilot_button.clicked.connect(self._toggle_autopilot)
         self.assistant_button = QPushButton("ASSISTENT")
         self.assistant_button.setObjectName("Ghost")
         self.assistant_button.setCheckable(True)
         self.assistant_button.clicked.connect(self._toggle_assistant)
         top_box.addWidget(self.view_title)
         top_box.addStretch(1)
+        top_box.addWidget(self.autopilot_button)
         top_box.addWidget(self.assistant_button)
         top_box.addWidget(self.system_chip)
         main_box.addWidget(top)
@@ -204,6 +211,7 @@ class MainWindow(QMainWindow):
         )
 
         self.apply_theme()
+        self._sync_autopilot_button(self.services.autopilot_enabled())
         self.navigate("overview")
 
         # System tray: closing the window while KIM OS works minimizes to the
@@ -372,11 +380,87 @@ class MainWindow(QMainWindow):
         # The run-detail page follows live state while visible.
         if current is self.view_run_detail:
             self.view_run_detail.refresh_if_current()
+        self._autopilot_tick(snapshot)
 
     def _engines_ready(self, engines) -> None:
         self.current_engines = engines
         if self.current_snapshot:
             self._distribute(self.current_snapshot)
+
+    # -------------------------------------------------------------- autopilot
+
+    def _sync_autopilot_button(self, enabled: bool) -> None:
+        self.autopilot_button.setChecked(enabled)
+        self.autopilot_button.setText(
+            texts.AUTOPILOT_ON if enabled else texts.AUTOPILOT_OFF
+        )
+
+    def _toggle_autopilot(self) -> None:
+        try:
+            enabled = self.services.autopilot_enabled()
+        except Exception as exc:
+            self._sync_autopilot_button(False)
+            self.show_error("Autopiloten kunde inte läsas", str(exc))
+            return
+        try:
+            if enabled:
+                self.services.set_autopilot(False)
+                self.toast("Autopiloten är avstängd — besluten väntar på dig igen.")
+            else:
+                if not self.confirm("AUTOPILOT", texts.AUTOPILOT_DISCLOSURE):
+                    self._sync_autopilot_button(False)
+                    return
+                self.services.set_autopilot(True)
+                self._autopilot_paused.clear()
+                self.toast(
+                    "Autopiloten är PÅ — en AI svarar i ditt ställe tills du "
+                    "stänger av den."
+                )
+        except Exception as exc:
+            self.show_error("Autopiloten kunde inte ändras", str(exc))
+        self._sync_autopilot_button(self.services.autopilot_enabled())
+        self.refresh_now()
+
+    def _autopilot_tick(self, snapshot: SnapshotVM) -> None:
+        """One pending owner decision at a time goes to the autopilot."""
+
+        try:
+            enabled = self.services.autopilot_enabled()
+        except Exception:
+            return
+        self._sync_autopilot_button(enabled)
+        if not enabled or self._autopilot_busy:
+            return
+        for decision in snapshot.decisions:
+            if decision.run_id in self._autopilot_paused:
+                continue
+            self._autopilot_dispatch(decision.run_id, decision.kind)
+            break
+
+    def _autopilot_dispatch(self, run_id: str, kind: str) -> None:
+        self._autopilot_busy = True
+        self.invoker.run(
+            lambda: self.services.autopilot_handle(run_id, kind),
+            on_done=self._autopilot_done,
+            on_error=lambda msg, tech: self._autopilot_failed(run_id, msg),
+        )
+
+    def _autopilot_done(self, outcome: dict) -> None:
+        self._autopilot_busy = False
+        action = str(outcome.get("action", ""))
+        run_id = str(outcome.get("run-id", ""))
+        if action == "LIMIT_REACHED" and run_id:
+            self._autopilot_paused.add(run_id)
+        self.toast(
+            texts.AUTOPILOT_ACTION_LABELS.get(action, f"Autopiloten: {action}")
+        )
+        self.refresh_now()
+
+    def _autopilot_failed(self, run_id: str, message: str) -> None:
+        # No modal dialogs from the autopilot loop: pause the run and move on.
+        self._autopilot_busy = False
+        self._autopilot_paused.add(run_id)
+        self.toast(f"Autopiloten pausades för en körning: {message}")
 
     # -------------------------------------------------------------- assistant
 

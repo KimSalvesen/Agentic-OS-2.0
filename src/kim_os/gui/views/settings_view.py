@@ -70,6 +70,21 @@ class SettingsView(QWidget):
         autonomous_note.setWordWrap(True)
         core.box.addWidget(autonomous_note)
 
+        self.autopilot = QCheckBox(
+            "Autopilot: en AI svarar i ditt ställe på alla väntande beslut (prototyp)"
+        )
+        core.box.addWidget(self.autopilot)
+        autopilot_note = QLabel(
+            "Prototyp-läge för att blåsa igenom utan stopp: kontraktsgodkännanden, "
+            "avgörande frågor, resultattest och blockeringar besvaras av en AI. "
+            "Varje svar loggas som AUTOPILOT, aldrig som du, och efter 5 "
+            "ingripanden per körning väntar körningen på dig igen. "
+            "Säkerhetsgränserna (ingen push, deploy, CAD/CAM-write) påverkas aldrig."
+        )
+        autopilot_note.setObjectName("Dim")
+        autopilot_note.setWordWrap(True)
+        core.box.addWidget(autopilot_note)
+
         verbosity_row = hbox(spacing=8)
         verbosity_label = QLabel("Detaljnivå (verbosity)")
         verbosity_label.setObjectName("Dim")
@@ -130,6 +145,7 @@ class SettingsView(QWidget):
             settings = self.app.services.load_settings()
             self.project_root.setText(str(settings["default-project-root"]))
             self.autonomous.setChecked(settings.get("autonomous-execution") is True)
+            self.autopilot.setChecked(settings.get("autopilot") is True)
             self.verbosity.setCurrentText(str(settings.get("verbosity", "normal")))
             self.auto_open.setChecked(settings.get("auto-open-result") is True)
             self.theme.setCurrentIndex(0 if self.app.theme_name == "dark" else 1)
@@ -152,6 +168,7 @@ class SettingsView(QWidget):
         changes = {
             "default-project-root": self.project_root.text().strip(),
             "autonomous-execution": self.autonomous.isChecked(),
+            "autopilot": self.autopilot.isChecked(),
             "verbosity": self.verbosity.currentText(),
             "auto-open-result": self.auto_open.isChecked(),
         }

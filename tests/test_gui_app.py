@@ -717,5 +717,84 @@ class BlockedAndRestartTests(GuiTestBase):
         )
 
 
+class AutopilotGuiTests(GuiTestBase):
+    def awaiting_result(self, name):
+        runtime, bootstrap_id, target = self.bootstrap_complete(name)
+        execution, _ = self.execution_runtime(runtime, target)
+        run = execution.create_execution_run(
+            bootstrap_runtime=runtime,
+            bootstrap_run_id=bootstrap_id,
+            actor_label=self.actor,
+        )
+        execution.plan(run["run-id"])
+        execution.execute(run["run-id"])
+        return run["run-id"]
+
+    def test_autopilot_button_toggles_setting_with_disclosure(self):
+        window = self.make_window(self.make_services())
+        self.assertEqual("AUTOPILOT: AV", window.autopilot_button.text())
+        self.assertFalse(window.services.autopilot_enabled())
+        # Declined disclosure leaves the autopilot off.
+        window.autopilot_button.click()
+        self.pump(0.1)
+        self.assertFalse(window.services.autopilot_enabled())
+        self.assertEqual("AUTOPILOT: AV", window.autopilot_button.text())
+        # Confirmed disclosure switches it on; a second click switches it off.
+        window.confirm = lambda *args, **kwargs: True  # type: ignore[method-assign]
+        window.autopilot_button.click()
+        self.pump(0.2)
+        self.assertTrue(window.services.autopilot_enabled())
+        self.assertEqual("AUTOPILOT: PÅ", window.autopilot_button.text())
+        window.autopilot_button.click()
+        self.pump(0.2)
+        self.assertFalse(window.services.autopilot_enabled())
+        self.assertEqual("AUTOPILOT: AV", window.autopilot_button.text())
+
+    def test_autopilot_dispatches_pending_decision(self):
+        services = self.make_services()
+        run_id = self.awaiting_result("gui-autopilot")
+        services.set_autopilot(True)
+        calls: list[tuple[str, str]] = []
+
+        def fake_handle(cc, rid, kind):
+            calls.append((rid, kind))
+            return {"run-id": rid, "kind": kind, "action": "RESULT_ACCEPTED"}
+
+        patcher = mock.patch.object(CommandCenter, "autopilot_handle", fake_handle)
+        patcher.start()
+        self._patches.append(patcher)
+        window = self.make_window(services)
+        self.assertTrue(self.pump(6, lambda: calls), "autopilot never dispatched")
+        self.assertEqual((run_id, "RESULT_TEST"), calls[0])
+        self.assertEqual("AUTOPILOT: PÅ", window.autopilot_button.text())
+
+    def test_autopilot_off_touches_nothing(self):
+        services = self.make_services()
+        self.awaiting_result("gui-autopilot-off")
+        patcher = mock.patch.object(CommandCenter, "autopilot_handle")
+        handle = patcher.start()
+        self._patches.append(patcher)
+        self.make_window(services)
+        self.pump(1.0)
+        handle.assert_not_called()
+
+    def test_autopilot_limit_pauses_run_until_owner(self):
+        services = self.make_services()
+        run_id = self.awaiting_result("gui-autopilot-limit")
+        services.set_autopilot(True)
+
+        def fake_handle(cc, rid, kind):
+            return {"run-id": rid, "kind": kind, "action": "LIMIT_REACHED"}
+
+        patcher = mock.patch.object(CommandCenter, "autopilot_handle", fake_handle)
+        patcher.start()
+        self._patches.append(patcher)
+        window = self.make_window(services)
+        self.assertTrue(
+            self.pump(6, lambda: run_id in window._autopilot_paused),
+            "run was never paused",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,10 @@ DEFAULTS: dict[str, Any] = {
     # tests and mock flows never start real engine processes implicitly; the
     # owner launcher enables it explicitly.
     "autonomous-execution": False,
+    # Autopilot: an advisory engine answers the owner's part of every pending
+    # decision so prototype runs blow through without stopping. Off by default;
+    # every autopilot answer is logged as AUTOPILOT, never as the owner.
+    "autopilot": False,
     "mode": "EXPERIMENTAL",
 }
 
@@ -28,6 +32,7 @@ SAFE_KEYS = {
     "verbosity",
     "auto-open-result",
     "autonomous-execution",
+    "autopilot",
 }
 
 
@@ -61,6 +66,8 @@ class SettingsStore:
             changes["autonomous-execution"], bool
         ):
             raise ValueError("autonomous-execution must be boolean")
+        if "autopilot" in changes and not isinstance(changes["autopilot"], bool):
+            raise ValueError("autopilot must be boolean")
         current.update(changes)
         current["mode"] = "EXPERIMENTAL"
         write_json_projection(self.path, current)
