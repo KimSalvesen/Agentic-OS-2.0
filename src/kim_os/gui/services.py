@@ -9,6 +9,7 @@ kim_os.exec_runner process that this module spawns and observes.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -1060,7 +1061,9 @@ class CommandCenter:
 
         count = self._autopilot_counts.get(run_id, 0)
         if count >= self.AUTOPILOT_LIMIT:
-            return {"run-id": run_id, "kind": kind, "action": "LIMIT_REACHED"}
+            outcome = {"run-id": run_id, "kind": kind, "action": "LIMIT_REACHED"}
+            self._autopilot_log(outcome)
+            return outcome
         self._autopilot_counts[run_id] = count + 1
         if kind == "CONTRACT_APPROVAL":
             handler = self._autopilot_contract
@@ -1083,7 +1086,28 @@ class CommandCenter:
             outcome = {"action": "RETRY_LATER", "detail": str(exc)}
         outcome["run-id"] = run_id
         outcome["kind"] = kind
+        self._autopilot_log(outcome)
         return outcome
+
+    def _autopilot_log(self, outcome: dict[str, Any]) -> None:
+        """Append every autopilot outcome to logs/autopilot.log.
+
+        Observability only — the GUI's toasts vanish after seconds, so this
+        file is the record of what the autopilot tried and why it backed off.
+        Logging must never block or fail the decision itself."""
+
+        try:
+            from ..util import utc_now
+
+            record = {"at": utc_now(), **outcome}
+            record.pop("detail", None)
+            if outcome.get("detail"):
+                record["detail"] = str(outcome["detail"])[:400]
+            path = self.paths.logs / "autopilot.log"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
     def _autopilot_contract(self, run_id: str) -> dict[str, Any]:
         from ..contracts import blocking_questions

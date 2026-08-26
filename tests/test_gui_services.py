@@ -1115,6 +1115,23 @@ class AutopilotServiceTests(ServicesTestBase):
         self.assertEqual("RETRY_LATER", outcome["action"])
         self.assertIn("Ingen motor", outcome["detail"])
 
+    def test_autopilot_outcomes_are_logged_to_file(self):
+        services = self.make_services()
+        self.with_helper({"guidance": "ok"})
+        raw = {"run-id": "run-log", "current-state": "BLOCKED", "blocker": {}}
+        with mock.patch.object(services.run_store, "get", return_value=raw), \
+                mock.patch.object(
+                    services.run_store, "get_contract", side_effect=KeyError("none")
+                ), mock.patch.object(CommandCenter, "replan_blocked_run"):
+            services.autopilot_handle("run-log", "BLOCKED_RUN")
+        log_path = services.paths.logs / "autopilot.log"
+        self.assertTrue(log_path.exists())
+        lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+        record = json.loads(lines[-1])
+        self.assertEqual("run-log", record["run-id"])
+        self.assertEqual("REPLANNED", record["action"])
+        self.assertIn("at", record)
+
     def test_autopilot_race_loss_reports_superseded(self):
         services = self.make_services()
         self.with_helper({"decision": "ACCEPT_RESULT", "change_text": ""})
