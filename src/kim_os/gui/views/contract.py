@@ -150,6 +150,9 @@ class ContractView(QWidget):
         self.app = app
         self.run_id: str | None = None
         self._busy = False
+        self._run_state = ""
+        self._state_message = ""
+        self._open_questions = 0
 
         outer = vbox(self, margin=0, spacing=0)
         scroll = QScrollArea()
@@ -229,7 +232,11 @@ class ContractView(QWidget):
 
     def load(self, run_id: str) -> None:
         self.run_id = run_id
-        self._set_busy(False)
+        self.contract = None
+        self._run_state = ""
+        self._state_message = ""
+        self._open_questions = 0
+        self._set_busy(True, "Läser kontraktets aktuella status …")
         self.app.invoker.run(
             lambda: self.app.services.latest_contract(run_id),
             on_done=self._render,
@@ -271,6 +278,7 @@ class ContractView(QWidget):
         if contract.run_id != self.run_id:
             return  # stale async result: the owner opened another contract
         self.contract = contract
+        self._run_state = contract.run_state
         self.title.setText(f"FÖRSTÅELSE — {contract.project_name}")
         self.revision_chip.set_palette(self.app.palette_map)
         self.revision_chip.set_status(f"REVISION {contract.revision}", "working")
@@ -297,9 +305,23 @@ class ContractView(QWidget):
             )
         else:
             self.questions_card.setVisible(False)
-        # The button stays clickable so a click always answers with guidance
-        # instead of silence; the canonical gate refuses regardless.
-        self.approve.setEnabled(not self._busy)
+
+        if contract.run_state in {"COMPLETE", "CANCELLED", "SUPERSEDED", "FAILED"}:
+            state_label = texts.BOOTSTRAP_STATE_LABELS.get(
+                contract.run_state, contract.run_state
+            )
+            self._state_message = (
+                f"Kontraktet är redan behandlat ({state_label}). "
+                "Öppna AKTIVA KÖRNINGAR för att följa det fortsatta arbetet."
+            )
+        elif contract.run_state != "AWAITING_OWNER_APPROVAL":
+            state_label = texts.BOOTSTRAP_STATE_LABELS.get(
+                contract.run_state, contract.run_state
+            )
+            self._state_message = f"Kontraktets aktuella status är {state_label}."
+        else:
+            self._state_message = ""
+        self._set_busy(False)
 
         self.tech_revision.set_value(contract.revision_id)
         self.tech_hash.set_value(contract.contract_hash)
@@ -318,9 +340,27 @@ class ContractView(QWidget):
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._busy = busy
-        for button in (self.approve, self.change, self.reject, self.cancel):
-            button.setEnabled(not busy)
-        self.busy_label.setText(message)
+        available = not busy and bool(self._run_state)
+        awaiting = self._run_state == "AWAITING_OWNER_APPROVAL"
+        understanding = self._run_state == "UNDERSTANDING"
+        changeable = self._run_state in {
+            "UNDERSTANDING",
+            "AWAITING_OWNER_APPROVAL",
+            "APPROVED",
+            "PLANNED",
+            "VERIFICATION_FAILED",
+        }
+        terminal = self._run_state in {"COMPLETE", "CANCELLED", "SUPERSEDED", "FAILED"}
+
+        # With open questions, APPROVE remains clickable only to show the
+        # existing guidance; no canonical approval action is sent.
+        self.approve.setEnabled(
+            available and (awaiting or (understanding and self._open_questions > 0))
+        )
+        self.change.setEnabled(available and changeable)
+        self.reject.setEnabled(available and (understanding or awaiting))
+        self.cancel.setEnabled(available and not terminal)
+        self.busy_label.setText(message or self._state_message)
 
     def _approve(self) -> None:
         if not self.run_id or self._busy:
@@ -332,6 +372,13 @@ class ContractView(QWidget):
                 "fråga(or) — se BEHÖVER DITT BESLUT längst ned. Klicka BEGÄR "
                 "ÄNDRING och skriv dina svar, så skapas en ny revision som kan "
                 "godkännas.",
+            )
+            return
+        if self._run_state != "AWAITING_OWNER_APPROVAL":
+            self.app.show_error(
+                "Kontraktet kan inte godkännas igen",
+                self._state_message
+                or "Kontraktet väntar inte längre på ägarens godkännande.",
             )
             return
         autonomous = self.app.services.load_settings().get("autonomous-execution") is True
@@ -360,6 +407,10 @@ class ContractView(QWidget):
         )
 
     def _approved(self, outcome: dict) -> None:
+        self._run_state = "COMPLETE"
+        self._state_message = (
+            "Kontraktet är godkänt och bootstrap-körningen är slutförd."
+        )
         self._set_busy(False)
         execution_run = outcome.get("execution-run-id")
         receipt = outcome.get("receipt", {})

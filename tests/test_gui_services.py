@@ -884,6 +884,31 @@ class ApproveFlowTests(ServicesTestBase):
         self.assertEqual("APPROVED", run["current-state"])
         self.assertEqual("project.execute.v1", run["skill-id"])
 
+    def test_repeated_approve_returns_existing_outcome_without_duplicate_run(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": True})
+        target = self.base / "workspaces" / "approve-idempotent"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        spawned = []
+        with mock.patch.object(
+            CommandCenter,
+            "_spawn_runner_locked",
+            lambda self, rid: spawned.append(rid) or 4713,
+        ):
+            first = services.approve_and_run(contract["run-id"], self.actor)
+            repeated = services.approve_and_run(contract["run-id"], self.actor)
+
+        self.assertTrue(repeated["already-completed"])
+        self.assertEqual(first["execution-run-id"], repeated["execution-run-id"])
+        self.assertEqual(first["receipt"]["receipt-id"], repeated["receipt"]["receipt-id"])
+        self.assertEqual([first["execution-run-id"]], spawned)
+
 
 class _AutopilotHelper:
     """Scripted advisory engine standing in for Grok/Claude in autopilot tests."""

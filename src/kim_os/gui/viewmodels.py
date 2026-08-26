@@ -553,6 +553,8 @@ class ContractVM:
     blocking_questions: tuple[Any, ...]
     future_gates: tuple[Any, ...]
     workspace_root: str
+    run_state: str = ""
+    next_action: str = ""
 
 
 def contract_vm(contract: dict[str, Any], run: dict[str, Any]) -> ContractVM:
@@ -582,6 +584,8 @@ def contract_vm(contract: dict[str, Any], run: dict[str, Any]) -> ContractVM:
         blocking_questions=questions,
         future_gates=tuple(payload.get("future_system_gates", ())),
         workspace_root=str(payload.get("workspace_root", "")),
+        run_state=str(run.get("current-state", "")),
+        next_action=str(run.get("next-action", "")),
     )
 
 

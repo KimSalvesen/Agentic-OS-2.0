@@ -345,6 +345,36 @@ class WorkPackageExperienceTests(GuiTestBase):
 
 
 class ContractButtonFeedbackTests(GuiTestBase):
+    def test_completed_contract_disables_owner_decision_buttons(self):
+        services = self.make_services()
+        services.update_settings({"autonomous-execution": False})
+        target = self.base / "workspaces" / "completed-contract"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contract = services.start_understanding(
+            purpose="Bygg en liten demonstrator.",
+            workspace=str(target),
+            constraints_text="",
+            actor=self.actor,
+        )
+        services.approve_and_run(contract["run-id"], self.actor)
+
+        window = self.make_window(services)
+        window.show_contract(contract["run-id"])
+        self.assertTrue(
+            self.pump(
+                10,
+                lambda: getattr(window.view_contract, "_run_state", "") == "COMPLETE",
+            )
+        )
+        for button in (
+            window.view_contract.approve,
+            window.view_contract.change,
+            window.view_contract.reject,
+            window.view_contract.cancel,
+        ):
+            self.assertFalse(button.isEnabled())
+        self.assertIn("redan behandlat", window.view_contract.busy_label.text())
+
     def test_approve_with_open_questions_answers_with_guidance(self):
         """A click must never be silent: approve with open decisive questions
 

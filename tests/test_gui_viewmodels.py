@@ -297,6 +297,21 @@ class DecisionAndSnapshotTests(unittest.TestCase):
 
 
 class ContractClipboardTests(unittest.TestCase):
+    def test_contract_vm_carries_current_run_state_for_action_gating(self):
+        contract = vm.contract_vm(
+            {
+                "contract-revision-id": "contract-run-boot-1-r1",
+                "revision-number": 1,
+                "contract-hash": "abc123",
+                "payload": {"goal": "Bygg", "workspace_root": r"C:\proj\Demo"},
+            },
+            bootstrap_run(
+                **{"current-state": "COMPLETE", "next-action": "NONE"}
+            ),
+        )
+        self.assertEqual("COMPLETE", contract.run_state)
+        self.assertEqual("NONE", contract.next_action)
+
     def test_clipboard_text_contains_all_sections(self):
         contract = vm.ContractVM(
             run_id="run-x",

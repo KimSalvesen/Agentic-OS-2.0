@@ -811,6 +811,49 @@ class CommandCenter:
 
         runtime = self._bootstrap()
         with self._action_lock:
+            # The contract view can outlive the bootstrap transition. Treat a
+            # repeated click after a successful bootstrap as an idempotent
+            # read of the already-created outcome instead of attempting a
+            # second owner action against a terminal run.
+            current = runtime.run_store.get(run_id)
+            if current.get("current-state") == "COMPLETE":
+                receipt = runtime.receipt_store.latest(run_id)
+                if receipt and receipt.get("verification-result") == "PASS":
+                    linked = [
+                        item
+                        for item in self.run_store.list()
+                        if item.get("skill-id") == vm.EXECUTION_SKILL
+                        and item.get("bootstrap-run-id") == run_id
+                    ]
+                    active_states = {
+                        "INTENT_REGISTERED",
+                        "APPROVED",
+                        "PLANNED",
+                        "RUNNING",
+                        "VERIFYING",
+                        "AWAITING_OWNER_RESULT_TEST",
+                        "BLOCKED",
+                        "VERIFICATION_FAILED",
+                    }
+                    active = [
+                        item for item in linked if item.get("current-state") in active_states
+                    ]
+                    candidates = active or linked
+                    existing_execution = max(
+                        candidates,
+                        key=lambda item: str(item.get("created-at", "")),
+                        default=None,
+                    )
+                    return {
+                        "receipt": receipt,
+                        "bootstrap-run-id": run_id,
+                        "execution-run-id": (
+                            existing_execution.get("run-id")
+                            if existing_execution is not None
+                            else None
+                        ),
+                        "already-completed": True,
+                    }
             contract = runtime.run_store.get_contract(run_id)
             from ..contracts import blocking_questions
 
