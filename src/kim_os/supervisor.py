@@ -118,7 +118,21 @@ def _matches_any(relative: str, globs: list[str]) -> bool:
 
 # Local build/test caches are byproducts of KIM OS running verification
 # commands, never engine scope escapes; they carry no authority or evidence.
-_IGNORED_SNAPSHOT_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+# .NET bin/obj/TestResults are included deliberately: dotnet build/test always
+# regenerates them (dll, pdb, *.g.cs, nuget-cache), and in live runs they
+# repeatedly produced false SCOPE_VIOLATIONs that exhausted repair budgets.
+# Trade-off: generated build output is not delivery — nothing executes from a
+# repo's obj/bin as source, and hand-written escapes still land in tracked
+# source paths that the scope check sees.
+_IGNORED_SNAPSHOT_DIRS = {
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "bin",
+    "obj",
+    "TestResults",
+}
 _IGNORED_SNAPSHOT_SUFFIXES = (".pyc", ".pyo")
 
 
